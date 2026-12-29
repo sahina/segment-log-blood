@@ -1,4 +1,4 @@
-/// The power cut sweeps of crash_tests.blood for a log that rolls: every write and flush of the
+/// The power cut sweeps of tests/crash_tests.blood for a log that rolls: every write and flush of the
 /// groups, of each new segment, of the sealer's closing runs and of the ending. After each cut the
 /// directory must hold every acknowledged record, in a layout that Rust's open recovers
 /// (`segment_log.testing.survey`), and the log must open and go on (`reopened`).

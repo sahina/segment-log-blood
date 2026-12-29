@@ -170,7 +170,7 @@ pub fn SegmentLog.scoped<R>(dir: str, move options: Options, body: SegmentLog ->
     }
 }
 
-// The steps of `scoped`. `drive` in roll_tests.blood runs them for a log with other limits, because a
+// The steps of `scoped`. `drive` in tests/roll_tests.blood runs them for a log with other limits, because a
 // body that can fail does not pass through two `@inline` functions.
 priv fn new_log(move core: segment_log.engine.Core) -> SegmentLog { SegmentLog { core: std.sync.Shared.new(move core) } }
 
