@@ -1,0 +1,112 @@
+/// Rules of the format that only an open log shows (rust: acceptance/format_rules.rs).
+namespace segment_log
+
+priv fn opened(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        SegmentLog.scoped(dir, NOW) { log => "open ${log.watermark()}" }?
+    } catch {
+        OpenError.Corrupt { segment, position } => "Corrupt $segment:$position",
+        _ => "refused",
+    }
+}
+
+/// A group of two records and then a closing run: its footer's place, from the frames of `low` as
+/// far as `cut` and of `high` from there.
+priv fn mixed_run(sealed: bool, cut: u64) -> (segment_log.testing.File, u64) {
+    let low = segment_log.testing.draft(0, 1)
+    low.group(1, 2, false)
+    let start = low.file.len()
+    let high = segment_log.testing.draft(0, 1)
+    high.group(1, 2, false)
+    let frames: u64 = if sealed { 3 } else { 4 }
+    let marks: Vec<u64> = []
+    if sealed {
+        let a = low.seal(1)
+        let _ = high.seal(2)
+        for p in a { marks.push(p) }
+    } else {
+        let a = low.roll(1)
+        let _ = high.roll(2)
+        for p in a { marks.push(p) }
+    }
+    // The frames have the same sizes under either epoch.
+    let at = if cut == frames { low.file.len() } else { marks[cut] }
+    let bytes = std.slice.to_vec(low.file.view_range(0, at))
+    for b in high.file.view_range(at, high.file.len()) { bytes.push(b) }
+    (segment_log.testing.File { base: 0, bytes: move bytes }, start)
+}
+
+// FORMAT-RULES.runepoch
+test "every frame of a closing run has the run's epoch" {
+    provide { segment_log.testing.Machine } {
+        for sealed in [false, true] {
+            let frames: u64 = if sealed { 3 } else { 4 }
+            let (whole, _) = mixed_run(sealed, 0)
+            segment_log.testing.install("/log", [move whole])?
+            assert opened("/log") == "open 2"
+            for cut in 1..frames {
+                let (mixed, start) = mixed_run(sealed, cut)
+                segment_log.testing.install("/log", [move mixed])?
+                assert opened("/log") == "Corrupt 0:$start"
+            }
+        }
+    }
+}
+
+// FORMAT-RULES.hdrepoch
+test "a frame below its segment header's epoch ends the log" {
+    provide { segment_log.testing.Machine } {
+        for epoch in [2u64, 3] {
+            let d = segment_log.testing.draft(0, 3)
+            d.group(epoch, 1, false)
+            segment_log.testing.install("/log", [d.whole()])?
+            assert opened("/log") == if epoch == 3 { "open 1" } else { "open 0" }
+        }
+    }
+}
+
+// FORMAT-RULES.footerorder
+test "a footer names its streams in unsigned byte order, and open refuses another order" {
+    provide { segment_log.testing.Machine } {
+        let names: Vec<Vec<u8>> = [b"b", [0x80u8].to_vec(), b"ab", b"a", b"B"]
+        SegmentLog.scoped("/log", Options { roll_bytes: 200, linger: std.time.Duration { ns: 0 } }) { log =>
+            let records: Vec<NewRecord> = []
+            for name in names { records.push(NewRecord { stream: name.clone(), expected: .Empty, payload: Vec.filled(50, 'x') }) }
+            assert send(log, move records)? is .Ok(_)
+            assert send(log, [plain("z", "1")])? is .Ok(_)
+        }?
+        let file = std.sys.Fs.read(segment_log.testing.SEGMENT)?
+        let found = segment_log.testing.scan(file.view_of())
+        assert found.rolled
+        let log_id = segment_log.codec.LogId.new(found.log_id)
+
+        // The footer is the frame before the locator.
+        let at = segment_log.codec.HEADER_LEN
+        let starts: Vec<u64> = []
+        while at < file.len() {
+            starts.push(at)
+            at += segment_log.codec.frame_len(file[at..])?
+        }
+        let footer_at = starts[starts.len() - 2]
+        let locator_at = starts[starts.len() - 1]
+        let frame = segment_log.codec.decode(log_id, file[footer_at..locator_at])?
+        let .Footer(footer) = frame.body else { assert false; return }
+        let tails: Vec<segment_log.codec.StreamTail> = []
+        let cursor: u64 = 0
+        while cursor < footer.streams.len() { tails.push(segment_log.codec.next_tail(footer.streams, mut cursor)) }
+        let order = ""
+        for t in tails { order = "$order ${t.stream.len()}:${t.stream[0]}" }
+        assert order == " 1:66 1:97 2:97 1:98 1:128"
+        tails.reverse()
+        let other = std.bytes.Bytes.new()
+        segment_log.codec.encode_footer(log_id, frame.epoch, frame.base_offset, footer.key_filter_position, tails, mut other)?
+        assert other.len() == locator_at - footer_at
+        let changed = std.slice.to_vec(file[0..footer_at])
+        for b in other.view_of() { changed.push(b) }
+        for b in file[locator_at..] { changed.push(b) }
+        segment_log.testing.install("/reversed", [segment_log.testing.File { base: 0, bytes: move changed }])?
+        segment_log.testing.install("/sorted", [segment_log.testing.File { base: 0, bytes: std.slice.to_vec(file.view_of()) }])?
+        assert opened("/sorted") == "open 5"
+        assert opened("/reversed").starts_with("Corrupt 0:")
+    }
+}

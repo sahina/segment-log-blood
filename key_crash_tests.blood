@@ -1,0 +1,163 @@
+/// A retry that is answered `deduplicated` promises as much as the first answer does: its record
+/// survives a power cut. These sweeps cut the power before and after every write and flush.
+namespace segment_log.crash
+
+/// Two groups of a record and two retries fill a segment.
+priv const KEYED_ROLLING: segment_log.Options = segment_log.Options { roll_bytes: 130, queue_capacity: 8, linger: std.time.Duration { ns: 0 } }
+priv const KEY_ROUNDS: u64 = 3
+
+@derive(Copy)
+priv struct KeyOutcome {
+    /// Retries that were answered as durable.
+    matched: u64
+    cut: bool
+    holds: bool
+    sound: bool
+    /// The next open knows every key, and appends what is missing once.
+    reopens: bool
+}
+
+/// Queues each record, a retry of it and a changed copy at once, so that they share a group. Then it sends
+/// the first record again, which can be in a rolled segment by then.
+priv fn keyed_caller(log: segment_log.SegmentLog, name: str) -> (Vec<segment_log.testing.Acked>, u64) needs { std.sys.Clock } {
+    let acked: Vec<segment_log.testing.Acked> = []
+    let matched: u64 = 0
+    let inbox = segment_log.Completions.new()
+    defer inbox.close()
+    for i in 0..KEY_ROUNDS {
+        let sent = try {
+            log.append_to(segment_log.testing.keyed(name, i, "$name$i"), inbox, i)?
+            log.append_to(segment_log.testing.keyed(name, i, "$name$i"), inbox, i)?
+            log.append_to(segment_log.testing.keyed(name, i, "refused"), inbox, i)?
+            log.append_to(segment_log.testing.keyed(name, 0, "${name}0"), inbox, 0)?
+            true
+        } catch { segment_log.AppendError.Poisoned => false, _ => { assert false; false } }
+        let done: Vec<segment_log.Completion> = []
+        while (inbox.wait(mut done) ?? 0) > 0 {}
+        for d in done {
+            match d.result {
+                .Ok(c) => {
+                    if c.deduplicated { matched += 1 }
+                    acked.push(acked_as(c, name, true, "$name${d.token}"))
+                },
+                .Err(.KeyConflict { index }) => { assert index == 0 },
+                .Err(.Indeterminate) | .Err(.Poisoned) => {},
+                .Err(_) => { assert false },
+            }
+        }
+        if !sent || log.poison_cause() is .Some(_) { break }
+    }
+    (acked, matched)
+}
+
+priv fn retry_until_cut(at: u64, before: bool, seed: u64) -> KeyOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    let _ = std.sim.Disk.run(.Cut { at, before })?
+    let acked: Vec<segment_log.testing.Acked> = []
+    let matched: u64 = 0
+    try {
+        segment_log.SegmentLog.scoped("/log", KEYED_ROLLING) { log =>
+            scope {
+                let a = fork { keyed_caller(log, "a") }
+                let b = fork { keyed_caller(log, "b") }
+                let (of_a, matched_a) = std.tasks.Task.join_ok(move a)
+                let (of_b, matched_b) = std.tasks.Task.join_ok(move b)
+                acked.append_move(move of_a)
+                acked.append_move(move of_b)
+                matched = matched_a + matched_b
+            }
+        }?
+    } catch {
+        // The cut hit `open`: nothing can have been acknowledged.
+        segment_log.OpenError.Io(_) => {},
+        _ => { assert false },
+    }
+    let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let found = segment_log.testing.survey("/log")?
+    let holds = segment_log.testing.holds_all(found.segments, acked)
+    // Every payload here has a key of its own, so a payload twice is a key twice.
+    let once = found.payloads.clone()
+    once.sort()
+    once.dedup()
+    let reopens = !opens_again(at / KEY_SHARES, seed) || keys_go_on(found, acked)?
+    KeyOutcome { matched, cut, holds, reopens, sound: found.wrong is .None && once.len() == found.payloads.len() && !found.payloads.contains("refused") }
+}
+
+/// Sends every record of both callers again, in order, whether it was answered or not. One that the cut left
+/// is recognized, and the others are appended. After that each is in the log once.
+priv fn keys_go_on(found: segment_log.testing.Survey, acked: [segment_log.testing.Acked]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let right = true
+    // No roll, whose key frames would take much of the simulated machine's memory.
+    let opened = try segment_log.SegmentLog.scoped("/log", segment_log.Options { linger: std.time.Duration { ns: 0 } }) { log =>
+        right = same_records(log, found, acked) == ""
+        for name in ["a", "b"] {
+            for i in 0..KEY_ROUNDS {
+                let got = answer_to(log, segment_log.testing.keyed(name, i, "$name$i"))
+                if !(got is .Some(c) && c.deduplicated == found.payloads.contains("$name$i") && c.records[0].revision == i) { right = false }
+            }
+        }
+    }
+    let after = segment_log.testing.survey("/log")?.payloads
+    let once = after.clone()
+    once.sort()
+    once.dedup()
+    opened.is_ok() && right && once.len() == after.len() && after.len() == 2 * KEY_ROUNDS
+}
+
+priv const KEY_SHARES: u64 = 6
+
+@inline
+priv fn key_sweep(first: u64, seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError } {
+    let cut_after_a_match: u64 = 0
+    let finished = false
+    for step in 0..50u64 {
+        for before in [true, false] {
+            for crash in 0..2u64 {
+                let o = retry_until_cut(first + step * KEY_SHARES, before, seed * 2 + crash)?
+                assert o.holds
+                assert o.sound
+                assert o.reopens
+                if o.cut && o.matched > 0 { cut_after_a_match += 1 }
+                if !o.cut {
+                    // Each round has two retries for each caller.
+                    assert o.matched == 4 * KEY_ROUNDS
+                    finished = true
+                }
+            }
+        }
+        if finished { break }
+    }
+    assert finished && cut_after_a_match >= 4
+}
+
+@timeout(ms: 120_000)
+test "a retry is answered only when its record survives a power cut, edges 1 of 6" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { key_sweep(1, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "a retry is answered only when its record survives a power cut, edges 2 of 6" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { key_sweep(2, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "a retry is answered only when its record survives a power cut, edges 3 of 6" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { key_sweep(3, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "a retry is answered only when its record survives a power cut, edges 4 of 6" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { key_sweep(4, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "a retry is answered only when its record survives a power cut, edges 5 of 6" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { key_sweep(5, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "a retry is answered only when its record survives a power cut, edges 6 of 6" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { key_sweep(6, seed)? }
+}

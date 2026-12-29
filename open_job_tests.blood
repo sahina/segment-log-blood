@@ -1,0 +1,433 @@
+/// An open that cuts its reads into jobs says and does what one that makes them one after another says and
+/// does, also when several segments are damaged (rust: engine/keys.rs, `SealedKeys::load_all`).
+namespace segment_log
+
+/// A log of `n` segments of one keyed record each. The newest one takes groups, or has just rolled, or is
+/// sealed. Also gives where each closed one's filter starts.
+priv fn many_segments(n: u64, newest: u64) -> (Vec<segment_log.testing.File>, Vec<u64>) {
+    let files: Vec<segment_log.testing.File> = []
+    let filters: Vec<u64> = []
+    for i in 0..n {
+        let d = segment_log.testing.draft(i, 1)
+        d.group(1, 1, true)
+        filters.push(d.file.len())
+        if i + 1 < n || newest == 1 { let _ = d.roll(1) } else if newest == 2 { let _ = d.seal(1) }
+        files.push(d.whole())
+    }
+    (files, filters)
+}
+
+priv struct Said {
+    word: str
+    files: Vec<segment_log.testing.File>
+    changes: Vec<str>
+    jobs: u64
+    /// The numbers of the calls that open each segment file, counted from 1, with its path.
+    opens: Vec<(u64, str)>
+}
+
+priv fn said_with(files: Vec<segment_log.testing.File>, width: u64) -> Said needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { said_at_fault(files, width, 0)? }
+
+/// Opens a log of `files`, whose call `fail_at` fails. The jobs run from the last to the first, which no
+/// serial open does.
+priv fn said_at_fault(files: Vec<segment_log.testing.File>, width: u64, fail_at: u64) -> Said needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    segment_log.testing.install("/log", files)?
+    let plan = segment_log.testing.Probe.new()
+    plan.fail_at = fail_at
+    let probe = std.sync.Shared.new_mutex(move plan)
+    defer std.sync.Shared.release_mutex(move probe)
+    let count = std.sync.Atomic.new(0u64)
+    let opened = provide { segment_log.testing.ProbedFs(probe.share()) } {
+        try segment_log.engine.prepare_with("/log", Options {}, segment_log.engine.Limits { log_filter: .Off }, false, width) { move jobs =>
+            let _ = count.fetch_add(jobs.len(), .Relaxed)
+            let answers: Vec<segment_log.engine.OpenAnswer> = []
+            while std.Vec.try_pop(mut jobs) is .Some(job) { answers.push(job.run()) }
+            answers.reverse()
+            answers
+        }
+    }
+    // The path of an I/O error too, which `word_of` leaves out.
+    let word = match move opened {
+        .Err(e) => if e is .Io(io) { "${error_word(e)} ${io.path}" } else { error_word(e) },
+        .Ok(core) => word_of(.Ok(move core), false),
+    }
+    let changes = std.sync.Shared.with_mutex(probe) { mut p => p.changes() }
+    let opens: Vec<(u64, str)> = []
+    std.sync.Shared.with_mutex(probe) { mut p =>
+        for i in 0..p.calls.len() { if p.calls[i].op == "open" { opens.push((i + 1, p.calls[i].path.clone())) } }
+    }
+    Said { word, files: segment_log.testing.files_in("/log")?, changes, jobs: count.load(.Relaxed), opens }
+}
+
+// OPEN-FAULTS: of several failures an open reports the one that comes first in its fixed order
+test "jobs side by side give the answer, the files and the changes of one after another" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rng = std.rand.seeded(seed)
+        let refused: u64 = 0
+        for n in 0..24u64 {
+            let count = 34 + rng.below(8)
+            let (files, _) = many_segments(count, n % 3)
+            // The run of the second-newest segment may be missing, which an open repairs.
+            if n % 4 == 0 {
+                let d = segment_log.testing.draft(count - 2, 1)
+                d.group(1, 1, true)
+                files[count - 2] = d.whole()
+            }
+            for _ in 0..rng.below(4) {
+                let k = rng.below(files.len())
+                let size = files[k].bytes.len()
+                match rng.below(8) {
+                    0 => { let _ = files.remove(k)? },
+                    1 => files[k].bytes.truncate(rng.below(size)),
+                    // Mostly past the group, which an open does not read in an older segment.
+                    _ => {
+                        let at = if rng.below(3) == 0 { rng.below(64) } else { 64 + rng.below(size - 64) }
+                        if at < size { files[k].bytes[at] = files[k].bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
+                    },
+                }
+                if files[k % files.len()].bytes.len() <= 64 { break }
+            }
+            let one = said_with(files, 1)?
+            std.sys.Fs.remove_tree("/log")?
+            for width in [2u64, 3, 8] {
+                let many = said_with(files, width)?
+                std.sys.Fs.remove_tree("/log")?
+                std.r#test.assert_msg(many.word == one.word, "case $n, $width jobs: ${many.word}, not ${one.word}")
+                std.r#test.assert_msg(segment_log.testing.difference(many.files, one.files) == "" && many.changes == one.changes, "case $n, $width jobs: other changes")
+                assert one.jobs == 0 && many.jobs >= 2
+            }
+            if !one.word.starts_with("open") && !one.word.starts_with("sealed") { refused += 1 }
+        }
+        assert refused > 0 && refused < 24
+    }
+}
+
+/// Spoils the header, the key filter or the locator of segment `k`.
+priv fn damage_part(mut files: Vec<segment_log.testing.File>, filters: Vec<u64>, k: u64, what: u64) {
+    let at = match what { 0 => 30, 1 => filters[k] + 40, _ => files[k].bytes.len() - 3 }
+    files[k].bytes[at] = files[k].bytes[at] ^ 1
+}
+
+test "the first bad segment of each kind of read is the one that is reported" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let (files, filters) = many_segments(40, 0)
+        for (what, position) in [(0u64, 0u64), (1, filters[3]), (2, files[3].bytes.len() - segment_log.codec.LOCATOR_LEN)] {
+            for later in [4u64, 20, 37] {
+                let some = files.clone()
+                damage_part(mut some, filters, later, what)
+                damage_part(mut some, filters, 3, what)
+                // What an open reads later does not come first, though its segment is older.
+                if what != 1 { damage_part(mut some, filters, 0, 1) }
+                if what == 0 { damage_part(mut some, filters, 1, 2) }
+                for width in [1u64, 8] { assert said_with(some, width)?.word == "Corrupt 3:$position" }
+            }
+        }
+    }
+}
+
+/// The number of the call that opens segment `k` for the read of kind `what`, or 0 when none does.
+priv fn open_of(said: Said, k: u64, what: u64) -> u64 {
+    let path = segment_log.engine.segment_path("/log", k)
+    let seen: u64 = 0
+    for (call, name) in said.opens {
+        if name == path {
+            if seen == what { return call }
+            seen += 1
+        }
+    }
+    0
+}
+
+// OPEN-FAULTS: of several failures an open reports the one that comes first in its fixed order
+test "of an I/O error and a bad segment in different jobs, the first in order is reported" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let (files, filters) = many_segments(40, 0)
+        // An open reads the header, then the summary, then the key filter of a segment, each through its own open.
+        for what in 0..3u64 {
+            let position = match what { 0 => 0, 1 => files[3].bytes.len() - segment_log.codec.LOCATOR_LEN, _ => filters[3] }
+            let kind = match what { 0 => 0u64, 1 => 2, _ => 1 }
+            for width in [1u64, 8] {
+                let some = files.clone()
+                damage_part(mut some, filters, 37, kind)
+                let plain = said_with(some, width)?
+                let call = open_of(plain, 3, what)
+                assert call > 0 && plain.word.starts_with("Corrupt 37:") && plain.changes == ["make /log"]
+                let first = said_at_fault(some, width, call)?
+                std.r#test.assert_msg(first.word == "Io 5 ${segment_log.engine.segment_path("/log", 3)}" && first.changes == plain.changes, "read $what, width $width: ${first.word}")
+
+                let other = files.clone()
+                damage_part(mut other, filters, 3, kind)
+                let refused = said_with(other, width)?
+                let later = open_of(refused, 37, what)
+                // Jobs that run side by side get as far as segment 37, and one alone stops before it.
+                assert (later > 0) == (width > 1)
+                let last = said_at_fault(other, width, later)?
+                std.r#test.assert_msg(last.word == "Corrupt 3:$position" && last.changes == refused.changes, "read $what, width $width: ${last.word}")
+            }
+        }
+    }
+}
+
+/// How many descriptors a log may have open, and who has them.
+@derive(Copy)
+priv struct Descriptor {
+    limit: u64
+    open: u64 = 0
+    /// Whether jobs run. Then other threads have up to 7 files open, a changing number.
+    jobs_run: bool = false
+    asked: u64 = 0
+    /// The opens that failed while jobs ran, and at another time.
+    short_in_jobs: u64 = 0
+    short: u64 = 0
+}
+
+/// Fails an open that the limit does not allow (EMFILE), and every open of segment file `barred`.
+priv layer FewDescriptors(move files: std.sync.Shared<std.sync.Mutex<Descriptor>>, barred: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let given = path != barred && std.sync.Shared.with_mutex(files) { mut f => take(mut f) }
+        if !given { fail std.sys.IoError { kind: .Other { code: 24 }, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !(std.sync.Shared.with_mutex(files) { mut f => take(mut f) }) { fail std.sys.IoError { kind: .Other { code: 24 }, path: "a mode" } }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(files) { mut f => f.open -= 1 }
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+priv fn take(mut f: Descriptor) -> bool {
+    f.asked += 1
+    let others = if f.jobs_run { f.asked * 5 % 8 } else { 0 }
+    if f.open + others >= f.limit {
+        if f.jobs_run { f.short_in_jobs += 1 } else { f.short += 1 }
+        return false
+    }
+    f.open += 1
+    true
+}
+
+/// What an open says that has `limit` descriptors, and what it was refused.
+priv fn said_with_few(files: Vec<segment_log.testing.File>, width: u64, limit: u64, barred: str) -> (str, Vec<str>, Descriptor) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    segment_log.testing.install("/log", files)?
+    let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+    defer std.sync.Shared.release_mutex(move probe)
+    let few = std.sync.Shared.new_mutex(Descriptor { limit })
+    defer std.sync.Shared.release_mutex(move few)
+    let opened = provide { segment_log.testing.ProbedFs(probe.share()), FewDescriptors(few.share(), barred) } {
+        try segment_log.engine.prepare_with("/log", Options {}, segment_log.engine.Limits { log_filter: .Off }, false, width) { move jobs =>
+            std.sync.Shared.with_mutex(few) { mut f => f.jobs_run = true }
+            let answers = segment_log.engine.run_here(move jobs)
+            std.sync.Shared.with_mutex(few) { mut f => f.jobs_run = false }
+            answers
+        }
+    }
+    let word = match move opened {
+        .Err(e) => if e is .Io(io) { "${error_word(e)} ${io.path}" } else { error_word(e) },
+        .Ok(core) => word_of(.Ok(move core), false),
+    }
+    (word, std.sync.Shared.with_mutex(probe) { mut p => p.changes() }, std.sync.Shared.with_mutex(few) { mut f => f })
+}
+
+// The simulated machine runs one job at a time, so the layer above plays the files that other jobs have open.
+test "an open whose jobs run out of descriptors says what one job at a time says" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let opens: u64 = 0
+        let ran_out: u64 = 0
+        for (one_bad, other_bad) in [(99u64, 99u64), (3, 99), (30, 99), (37, 3), (12, 20)] {
+            for kind in 0..3u64 {
+                let (files, filters) = many_segments(40, 0)
+                for k in [one_bad, other_bad] { if k < 40 { damage_part(mut files, filters, k, kind) } }
+                for limit in 0..11u64 {
+                    let (one, one_changes, _) = said_with_few(files, 1, limit, "")?
+                    for width in [2u64, 8] {
+                        let (many, many_changes, few) = said_with_few(files, width, limit, "")?
+                        std.r#test.assert_msg(many == one && many_changes == one_changes, "limit $limit, $width jobs: $many, not $one")
+                        if few.short_in_jobs > 0 { ran_out += 1 }
+                        // Every open that one job at a time gets is one that this one gets in the end.
+                        assert (few.short > 0) == one.starts_with("Io 24")
+                        if one.starts_with("open") { opens += 1 }
+                    }
+                }
+            }
+        }
+        assert opens > 0 && ran_out > 100
+
+        // An open that never gets a segment's file.
+        for (k, bad, want) in [(3u64, 37u64, "Io 24"), (37, 3, "Corrupt 3:"), (20, 99, "Io 24")] {
+            for kind in 0..3u64 {
+                let (files, filters) = many_segments(40, 0)
+                if bad < 40 { damage_part(mut files, filters, bad, kind) }
+                let path = segment_log.engine.segment_path("/log", k)
+                let (one, _, _) = said_with_few(files, 1, 20, path)?
+                let (many, _, _) = said_with_few(files, 8, 20, path)?
+                // The first read of all is the header's, so a bad filter comes after it.
+                assert if want == "Io 24" || kind != 0 { one == "Io 24 $path" } else { one.starts_with(want) }
+                std.r#test.assert_msg(many == one, "no file $k: $many, not $one")
+            }
+        }
+    }
+}
+
+/// Segments whose footers name `streams` streams of 995 bytes each.
+priv fn wide_segments(n: u64, streams: u64) -> Vec<segment_log.testing.File> {
+    let files: Vec<segment_log.testing.File> = []
+    for k in 0..n {
+        let d = segment_log.testing.draft(k * streams, 1)
+        let names: Vec<Vec<u8>> = Vec.from_fn(streams) { i => segment_log.testing.bytes("${"x".repeat(990)}-${1000 + i}") }
+        let entries: Vec<segment_log.codec.Entry> = []
+        for i in 0..names.len() { entries.push(segment_log.codec.Entry { stream: names[i].view_of(), key: .None, payload: b"p", revision: k }) }
+        let position = d.file.len()
+        let encoded = try segment_log.codec.encode_group(d.log, 1, d.next, 0, entries, mut d.file)
+        assert encoded.is_ok()
+        for i in 0..names.len() { d.tails.insert(names[i].clone(), segment_log.engine.Tail { revision: k, offset: d.next + i, position }) }
+        d.next += names.len()
+        if k + 1 < n { let _ = d.roll(1) }
+        files.push(d.whole())
+    }
+    files
+}
+
+test "an open of long footers holds a few of them at a time, and says the same" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Four jobs of 8, 8, 8 and 1 segments share 4 MiB. How many looks they take, and how many follow one another.
+        for (streams, taken, usable) in [(1200u64, 1u64, 1u64), (300, 10, 3), (100, 25, 25)] {
+            let files = wide_segments(26, streams)
+            segment_log.testing.install("/log", files)?
+            let named: Vec<segment_log.engine.SealedSummary> = []
+            for k in 0..25u64 { named.push(segment_log.engine.SealedSummary { base: k * streams, next: 0, filter_at: 0, footer_at: 0 }) }
+            let count = std.sync.Atomic.new(0u64)
+            let some = segment_log.engine.read_segments_of("/log", .Looks(segment_log.codec.LogId.new([segment_log.testing.DRAFT_LOG; 16])), named, 8) { move jobs =>
+                assert jobs.len() == 4
+                let answers = segment_log.engine.run_here(move jobs)
+                for a in answers { let _ = count.fetch_add(a.looks.len(), .Relaxed) }
+                answers
+            }
+            std.r#test.assert_msg(some.failure is .None && some.looks.len() == usable && count.load(.Relaxed) == taken, "$streams streams: ${some.looks.len()} of ${count.load(.Relaxed)} looks")
+            for bad in [false, true] {
+                if bad {
+                    let at = files[19].bytes.len() - segment_log.codec.LOCATOR_LEN - 9
+                    files[19].bytes[at] = files[19].bytes[at] ^ 1
+                }
+                let one = said_with(files, 1)?
+                let many = said_with(files, 8)?
+                assert if bad { one.word.starts_with("Corrupt ${19 * streams}:") } else { one.word.starts_with("open ${26 * streams} at") }
+                std.r#test.assert_msg(many.word == one.word, "${many.word}, not ${one.word}")
+                assert many.changes == one.changes && many.jobs >= 2
+            }
+        }
+    }
+}
+
+priv fn open_word(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    match move try SegmentLog.open(dir, Options { roll_bytes: 1, linger: NO_LINGER }) {
+        .Err(e) => error_word(e),
+        .Ok(owner) => { owner.close(); "open" },
+    }
+}
+
+/// Flips a bit of a segment's file; twice gives the file back.
+priv fn flip_on_disk(dir: str, base: u64, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(segment_log.engine.segment_path(dir, base), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let byte = std.bytes.Bytes.new()
+    std.sys.Fs.read_at(fd, at, 1, mut byte)?
+    let _ = std.sys.Fs.write_at(fd, at, [byte.byte(0) ^ 1])?
+}
+
+@timeout(ms: 120_000)
+test "threads load 120 segments: a retry finds every key, and the first bad filter refuses the log" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let (files, filters) = many_segments(120, 0)
+        segment_log.testing.install(dir, files)?
+        flip_on_disk(dir, 2, filters[2] + 40)?
+        flip_on_disk(dir, 90, filters[90] + 40)?
+        let before = segment_log.testing.files_in(dir)?
+        for _ in 0..20 { assert open_word(dir) == "Corrupt 2:${filters[2]}" }
+        assert segment_log.testing.difference(segment_log.testing.files_in(dir)?, before) == ""
+        flip_on_disk(dir, 2, filters[2] + 40)?
+        assert open_word(dir) == "Corrupt 90:${filters[90]}"
+        flip_on_disk(dir, 90, filters[90] + 40)?
+        let owner = SegmentLog.open(dir, Options { roll_bytes: 1, linger: NO_LINGER })?
+        defer owner.close()
+        for i in 0..120u64 {
+            let again = owner.log.append(segment_log.testing.keyed("s", i, "p$i"))?.wait()?
+            assert again.deduplicated && again.records[0].offset == i
+        }
+        assert owner.log.watermark() == 120
+    }
+}
+
+test "an open's jobs run on the caller's thread when there is no other" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let (files, filters) = many_segments(40, 0)
+        segment_log.testing.install(dir, files)?
+        provide { std.sys.Threads.Denied } {
+            for bad in [true, false] {
+                if bad { flip_on_disk(dir, 30, filters[30] + 40)? }
+                let opened = try segment_log.engine.prepare_with(dir, Options {}, segment_log.engine.Limits { log_filter: .Off }, false, OPEN_THREADS) { move jobs => run_in_threads(move jobs) }
+                let word = word_of(move opened, false)
+                if bad {
+                    assert word == "Corrupt 30:${filters[30]}"
+                    flip_on_disk(dir, 30, filters[30] + 40)?
+                } else { assert word.starts_with("open") }
+            }
+        }
+    }
+}
+
+priv fn reader_answer(dir: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    match move try LogReader.open(dir) {
+        .Err(e) => error_word(e),
+        .Ok(r) => { r.close(); "open" },
+    }
+}
+
+// The search for a proof goes through the file in windows of two of the largest frames.
+@timeout(ms: 120_000)
+test "a frame that proves the damage before it is found at every edge of the search" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let d = segment_log.testing.draft(0, 1)
+        d.group(1, 1, false)
+        let start = segment_log.codec.HEADER_LEN
+        let frame = std.slice.to_vec(d.file.view_range(start, d.file.len()))
+        let largest = segment_log.codec.ENVELOPE_LEN + segment_log.codec.FRAME_BODY_LIMIT
+        let length = start + 1 + 2 * largest + 1000
+        segment_log.testing.install(dir, [d.upto(start)])?
+        let fd: std.os.Fd = std.sys.Fs.open(segment_log.engine.segment_path(dir, 0), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, length)?
+        assert reader_answer(dir) == "NotSealed"
+        // The last position that the first window serves is `start + 1 + largest`.
+        for at in [start + 1, start + 2, start + largest, start + 1 + largest, start + 2 + largest, start + 3 + largest, length - frame.len()] {
+            let _ = std.sys.Fs.write_at(fd, at, frame)?
+            std.r#test.assert_msg(reader_answer(dir) == "Corrupt 0:$start", "a frame at $at")
+            let _ = std.sys.Fs.write_at(fd, at, Vec.filled(frame.len(), 0u8))?
+        }
+        // The first place after the first window, where a head says that its frame is the largest one. The
+        // window lacks the frame's last byte. The file has it, and no group is that long.
+        let head = std.slice.to_vec(frame[0..36])
+        for i in 0..3u64 { head[i] = 0 }
+        head[3] = 1
+        assert std.bytes.load_u32_le(head, 0).to_u64() == segment_log.codec.FRAME_BODY_LIMIT
+        let _ = std.sys.Fs.write_at(fd, start + 2 + largest, head)?
+        assert reader_answer(dir) == "NotSealed"
+        let _ = std.sys.Fs.write_at(fd, start + 2 + largest, Vec.filled(head.len(), 0u8))?
+        // The file ends one byte before the frame does.
+        let _ = std.sys.Fs.write_at(fd, length - frame.len(), frame)?
+        std.sys.Fs.truncate(fd, length - 1)?
+        assert reader_answer(dir) == "NotSealed"
+    }
+}

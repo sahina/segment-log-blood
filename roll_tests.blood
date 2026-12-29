@@ -1,0 +1,153 @@
+/// Rolls: when a segment ends, what its closing run holds, and that the log goes on.
+namespace segment_log
+
+/// `SegmentLog.scoped` for a log that is ready to run, so that a test can give it lower limits or
+/// resume one.
+@inline
+priv fn drive<R>(move core: segment_log.engine.Core, body: SegmentLog -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { E } {
+    let log = new_log(move core)
+    defer release_log(move log)
+    scope {
+        let sealer = fork { run_sealer(log) }
+        let writer = fork { run_writer(log) }
+        let builder = fork { run_builder(log) }
+        defer {
+            stop_log(log)
+            std.tasks.Task.join_ok(move writer)
+            std.tasks.Task.join_ok(move sealer)
+            std.tasks.Task.join_ok(move builder)
+        }
+        await_running(log)
+        body(log)?
+    }
+}
+
+/// Appends `n` keyed records to one stream, from revision `from`, each once the last is durable.
+priv fn append_each(log: SegmentLog, from: u64, n: u64) needs { std.sys.Clock } fails { AppendError, CommitError } {
+    for i in from..from + n { let _ = log.append(segment_log.testing.keyed("s", i, "p$i"))?.wait()? }
+}
+
+/// The records of each segment, as first offset and count.
+priv fn spans(found: segment_log.testing.Survey) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for s in found.segments { all.push((s.base, s.next - s.base)) }
+    all
+}
+
+priv fn payloads(n: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..n { all.push("p$i") }
+    all
+}
+
+/// The length of a one-record group of `append_each`, for revisions under 10.
+priv fn group_size() -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, CommitError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    SegmentLog.scoped("/log", Options {}) { log => append_each(log, 0, 1)? }?
+    std.sys.Fs.read(segment_log.testing.SEGMENT)?.len() - segment_log.codec.HEADER_LEN - 32
+}
+
+test "a segment rolls at roll_bytes, before the group that would follow, and never empty" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let group = group_size()?
+        // What the segment holds when it is exactly full, one byte short of that, and with a limit
+        // that even an empty segment reaches.
+        for (roll_bytes, each) in [(64 + 2 * group, 2u64), (64 + 2 * group + 1, 3), (1, 1)] {
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+                append_each(log, 0, 7)?
+                assert log.watermark() == 7
+                assert log.stream_head(b"s") == Option.Some(StreamHead { revision: 6, offset: 6 })
+            }?
+            let found = segment_log.testing.survey("/log")?
+            assert found.wrong is .None && !found.pending && !found.torn_header
+            assert found.payloads == payloads(7)
+            let want: Vec<(u64, u64)> = []
+            for at in 0..(6 / each + 1) { want.push((at * each, std.num.min(each, 7 - at * each))) }
+            assert spans(found) == want
+            // A clean close ends only the newest segment with a close frame.
+            for i in 0..found.segments.len() {
+                assert found.segments[i].rolled == (i + 1 < found.segments.len())
+                assert found.segments[i].ends_with_close == (i + 1 == found.segments.len())
+            }
+        }
+    }
+}
+
+test "a group never crosses a roll, and a refused submit does not cause one" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", Options { roll_bytes: 100 }) { log =>
+            let inbox = Completions.new()
+            defer inbox.close()
+            // One group far over `roll_bytes`.
+            for i in 0..5u64 { log.append_to(segment_log.testing.keyed("s", i, "p$i"), inbox, i)? }
+            let done: Vec<Completion> = []
+            while inbox.wait(mut done)? > 0 {}
+            for d in done { assert d.result.is_ok() }
+            let wrong = try log.append(segment_log.testing.keyed("s", 9, "x"))?.wait()
+            assert wrong is .Err(.WrongRevision { index: 0, actual: .Some(4) })
+            assert std.sys.Fs.list("/log")?.len() == 2
+            append_each(log, 5, 1)?
+        }?
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && spans(found) == [(0, 5), (5, 1)]
+        assert found.segments[0].groups.len() == 1
+    }
+}
+
+test "a segment rolls when its footer or its key index is full" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        // A footer entry is 28 bytes and the stream's name.
+        let footer = segment_log.engine.Limits { footer_body: segment_log.codec.FOOTER_HEADER_LEN + 3 * 30 }
+        let core = segment_log.engine.prepare("/log", Options {}, footer, false)?
+        drive(move core) { log =>
+            for i in 0..8u64 { let _ = log.append(segment_log.testing.single("t$i", 0, "p$i"))?.wait()? }
+            // A known stream needs no room.
+            let _ = log.append(segment_log.testing.single("t7", 1, "p8"))?.wait()?
+            let _ = log.append(segment_log.testing.single("t6", 1, "p9"))?.wait()?
+            let _ = log.append(segment_log.testing.single("t0", 1, "p10"))?.wait()?
+            // Known to the log, but not to the segment.
+            let _ = log.append(segment_log.testing.single("t1", 1, "p11"))?.wait()?
+        }
+        let by_streams = segment_log.testing.survey("/log")?
+        assert by_streams.wrong is .None && spans(by_streams) == [(0, 3), (3, 3), (6, 5), (11, 1)]
+        assert by_streams.payloads == payloads(12)
+
+        let _ = std.sim.Disk.run(.Reset)?
+        let keys = segment_log.engine.Limits { keyed_records: 4 }
+        let small = segment_log.engine.prepare("/log", Options {}, keys, false)?
+        drive(move small) { log =>
+            append_each(log, 0, 4)?
+            let _ = log.append(segment_log.testing.single("u", 0, "p4"))?.wait()?
+            // Within one group: two fit with it, and the third starts the next group and segment.
+            append_each(log, 4, 2)?
+            let inbox = Completions.new()
+            defer inbox.close()
+            for i in 6..9u64 { log.append_to(segment_log.testing.keyed("s", i, "p${i + 1}"), inbox, i)? }
+            let done: Vec<Completion> = []
+            while inbox.wait(mut done)? > 0 {}
+            for d in done { assert d.result.is_ok() }
+        }
+        let by_keys = segment_log.testing.survey("/log")?
+        assert by_keys.wrong is .None && spans(by_keys) == [(0, 5), (5, 4), (9, 1)]
+    }
+}
+
+test "seal finishes the closing run that is pending" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for n in 1..6u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options { roll_bytes: 1 }) { log =>
+                append_each(log, 0, n)?
+                log.seal()?
+            }?
+            let found = segment_log.testing.survey("/log")?
+            assert found.wrong is .None && !found.pending && found.payloads == payloads(n)
+            assert found.segments.len() == n && found.segments[n - 1].sealed
+            let reader = LogReader.open("/log")?
+            let read = try reader.read(0, 100)
+            reader.close()
+            assert read?.len() == n
+        }
+    }
+}

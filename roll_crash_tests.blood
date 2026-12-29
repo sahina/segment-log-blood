@@ -1,0 +1,162 @@
+/// The power cut sweeps of crash_tests.blood for a log that rolls: every write and flush of the
+/// groups, of each new segment, of the sealer's closing runs and of the ending. After each cut the
+/// directory must hold every acknowledged record, in a layout that Rust's open recovers
+/// (`segment_log.testing.survey`), and the log must open and go on (`reopened`).
+namespace segment_log.crash
+
+/// The queue is small because the simulated machine has little memory. A segment rolls once it holds two submits: a one-record group is 59 bytes long, one
+/// of two 78, and a key adds 3.
+priv const ROLLING: segment_log.Options = segment_log.Options { roll_bytes: 125, queue_capacity: 8, linger: std.time.Duration { ns: 0 } }
+
+/// Rounds of each of the two callers. They make three rolls at least, so a closing run that never
+/// became durable has a later segment to be missed behind.
+priv const ROLL_ROUNDS: u64 = 4
+
+@derive(Copy)
+priv struct RollOutcome {
+    acked: u64
+    cut: bool
+    /// Every acknowledged record is in the log at its offset, whole.
+    holds: bool
+    /// The directory is one that open recovers, and its ending is whole if the run was told so.
+    sound: bool
+    segments: u64
+    torn_header: bool
+    pending: bool
+    torn_run: bool
+    /// The next open finds the same log, and goes on.
+    reopens: bool
+}
+
+/// `blocking_caller`, and one record has a key. Its segment's closing run has key frames of 8 KiB, so a
+/// cut can keep the footer and lose some of them. One such run is all that the machine has memory for.
+priv fn rolling_caller(log: segment_log.SegmentLog, name: str) -> Vec<segment_log.testing.Acked> needs { std.sys.Clock } {
+    let acked: Vec<segment_log.testing.Acked> = []
+    for i in 0..ROLL_ROUNDS {
+        let payload = "$name$i"
+        let keyed = name == "a" && i == 1
+        let submit = if keyed { segment_log.testing.keyed(name, i, payload) } else { segment_log.testing.single(name, i, payload) }
+        let done = try { log.append(move submit)?.wait()? } catch {
+            segment_log.AppendError.Poisoned => break,
+            segment_log.CommitError.Indeterminate | segment_log.CommitError.Poisoned => break,
+            _ => { assert false; break },
+        }
+        acked.push(acked_as(done, name, keyed, payload))
+    }
+    acked
+}
+
+priv fn roll_until_cut(seals: bool, at: u64, before: bool, seed: u64) -> RollOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    let _ = std.sim.Disk.run(.Cut { at, before })?
+    let acked: Vec<segment_log.testing.Acked> = []
+    let sealed = false
+    try {
+        segment_log.SegmentLog.scoped("/log", ROLLING) { log =>
+            scope {
+                let a = fork { rolling_caller(log, "a") }
+                let b = fork { rolling_caller(log, "b") }
+                acked.append_move(std.tasks.Task.join_ok(move a))
+                acked.append_move(std.tasks.Task.join_ok(move b))
+            }
+            if seals { sealed = (try log.seal()).is_ok() }
+        }?
+    } catch {
+        segment_log.OpenError.Io(_) => {},
+        _ => { assert false },
+    }
+    let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let found = segment_log.testing.survey("/log")?
+    let holds = segment_log.testing.holds_all(found.segments, acked)
+    let n = found.segments.len()
+    let ended = n > 0 && !found.pending && !found.torn_header && (if seals { found.segments[n - 1].sealed } else { found.segments[n - 1].ends_with_close })
+    let promised = if seals { sealed } else { !cut }
+    let reopens = !opens_again(at / SHARES, seed) || reopened(found, acked, ROLLING)? == ""
+    RollOutcome {
+        acked: acked.len()
+        cut
+        holds
+        sound: found.wrong is .None && (ended || !promised)
+        segments: n
+        torn_header: found.torn_header
+        pending: found.pending
+        torn_run: found.torn_run
+        reopens
+    }
+}
+
+/// The tests that share one sweep. A simulated machine has too little memory for all of it.
+priv const SHARES: u64 = 4
+
+/// Cuts the power before and after every `SHARES`th write or flush, from number `first` on.
+@inline
+priv fn roll_sweep(seals: bool, first: u64, seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError } {
+    // How often the sweep met what it is for.
+    let after_two_rolls: u64 = 0
+    let pending: u64 = 0
+    let torn: u64 = 0
+    let finished = false
+    for step in 0..50u64 {
+        for before in [true, false] {
+            for crash in 0..2u64 {
+                let o = roll_until_cut(seals, first + step * SHARES, before, seed * 2 + crash)?
+                assert o.holds
+                assert o.sound
+                assert o.reopens
+                if o.cut && o.segments > 2 { after_two_rolls += 1 }
+                if o.pending { pending += 1 }
+                if o.torn_run || o.torn_header { torn += 1 }
+                if !o.cut {
+                    assert o.acked == 2 * ROLL_ROUNDS && o.segments > 3
+                    finished = true
+                }
+            }
+        }
+        if finished { break }
+    }
+    assert finished
+    assert after_two_rolls >= 8 && pending >= 4 && torn >= 2
+}
+
+// KEY-FRAMES-CRASH.steps, KEY-FRAMES-CRASH.sealer, KEY-FRAMES-CRASH.keys, STEPPED-CRASH.trace
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and closes, edges 1 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(false, 1, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and closes, edges 2 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(false, 2, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and closes, edges 3 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(false, 3, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and closes, edges 4 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(false, 4, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and is sealed, edges 1 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(true, 1, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and is sealed, edges 2 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(true, 2, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and is sealed, edges 3 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(true, 3, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "acknowledged submits survive a power cut in a log that rolls and is sealed, edges 4 of 4" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { roll_sweep(true, 4, seed)? }
+}

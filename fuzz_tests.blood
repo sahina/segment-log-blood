@@ -1,0 +1,101 @@
+/// Arbitrary and damaged files: `open` and reads give an error or records that were written, and
+/// never panic (rust: fuzz/fuzz_targets, testing.md).
+namespace segment_log
+
+/// What `open` of `dir` gives: the error, or every record as `offset=payload`.
+priv fn outcome(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        SegmentLog.scoped(dir, NOW) { log =>
+            match try log.read(0, std.u64.MAX) {
+                .Ok(records) => {
+                    let word = "open ${log.watermark()}:"
+                    for r in records { word = "$word ${r.offset}=${std.text.from_utf8_lossy(r.payload.view_of())}" }
+                    word
+                },
+                .Err(_) => "read failed",
+            }
+        }?
+    } catch {
+        OpenError.Exhausted => "Exhausted",
+        OpenError.Corrupt { .. } => "Corrupt",
+        _ => "other",
+    }
+}
+
+// FUZZ-RECOVERY
+test "open of bytes after a header fails as corrupt or keeps a prefix, and opens the same again" (seed: u64, mut t: std.Tape) {
+    provide { segment_log.testing.Machine } {
+        for _ in 0..12u64 {
+            let d = segment_log.testing.draft(0, 1)
+            for _ in 0..t.pick(4) {
+                match t.pick(4) {
+                    0 => d.close(1),
+                    1 => {
+                        let noise: Vec<u8> = []
+                        for _ in 0..1 + t.pick(60) { noise.push(t.pick(256).to_u8()) }
+                        d.push(noise.view_of())
+                    },
+                    _ => d.group(1 + t.pick(2), 1 + t.pick(3), t.bool()),
+                }
+            }
+            for _ in 0..t.pick(3) {
+                if d.file.len() > segment_log.codec.HEADER_LEN {
+                    d.flip(segment_log.codec.HEADER_LEN + t.pick(d.file.len() - segment_log.codec.HEADER_LEN))
+                }
+            }
+            let written = d.next
+            segment_log.testing.install("/log", [d.whole()])?
+            let first = outcome("/log")
+            let again = outcome("/log")
+            assert first == again
+            assert first == "Corrupt" || first.starts_with("open ")
+            if first.starts_with("open ") {
+                // A kept prefix: every record is the one the builder put at its offset.
+                let kept = 0u64
+                for n in 0..=written { if first.starts_with("open $n:") { kept = n } }
+                let want = "open $kept:"
+                for i in 0..kept { want = "$want $i=p$i" }
+                assert first == want
+            }
+        }
+    }
+}
+
+// FUZZ-LOG
+test "after appends, a power cut or a seal, and one damaged byte, no read gives a wrong record" (seed: u64, mut t: std.Tape) {
+    provide { segment_log.testing.Machine } {
+        for _ in 0..6u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let seals = t.bool()
+            let want: Vec<str> = []
+            SegmentLog.scoped("/log", Options { roll_bytes: [1u64, 200, 1_000_000][t.pick(3)], linger: std.time.Duration { ns: 0 } }) { log =>
+                for i in 0..1 + t.pick(6) {
+                    let _ = send(log, [plain("s$i", "v$i")])?
+                    want.push("v$i")
+                }
+                if seals { log.seal()? }
+            }?
+            if !seals && t.bool() { let _ = std.sim.Disk.run(.CutCrash { seed: t.pick(1000) })? }
+            let bases = segment_log.engine.segment_bases("/log")?
+            let path = std.path.join("/log", segment_log.testing.name_of(bases[t.pick(bases.len())]))
+            let bytes = std.sys.Fs.read(path)?
+            let at = t.pick(bytes.len())
+            let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+            let written = try std.sys.Fs.write_at(fd, at, [bytes[at] ^ (1u8 + t.pick(255).to_u8())])
+            std.sys.Fs.close_quiet(move fd)
+            let _ = written?
+            let got = outcome("/log")
+            let allowed = got == "Corrupt" || got == "read failed" || got == "other"
+            if !allowed {
+                // What it keeps is a prefix of what was appended.
+                let found = false
+                for n in 0..=want.len() {
+                    let prefix = "open $n:"
+                    for i in 0..n { prefix = "$prefix $i=v$i" }
+                    if got == prefix { found = true }
+                }
+                assert found
+            }
+        }
+    }
+}

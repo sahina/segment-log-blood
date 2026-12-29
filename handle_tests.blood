@@ -1,0 +1,131 @@
+/// How many file descriptors one log holds. A process can have as few as 256, and a writer that gets
+/// none for its next segment stops the log.
+namespace segment_log
+
+@derive(Copy)
+priv struct Descriptors {
+    open: u64 = 0
+    /// The most that were open at once.
+    most: u64 = 0
+    /// The same for `read_at` calls.
+    reading: u64 = 0
+    most_reading: u64 = 0
+}
+
+priv fn count_open(files: std.sync.Shared<std.sync.Mutex<Descriptors>>) {
+    std.sync.Shared.with_mutex(files) { mut f =>
+        f.open += 1
+        f.most = std.num.max(f.most, f.open)
+    }
+}
+
+/// Counts open descriptors, and makes a read and its open take virtual time, so that reads overlap.
+priv layer CountedFs(move files: std.sync.Shared<std.sync.Mutex<Descriptors>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        // Only reads open a file this way. Two of them can then open the same one at once.
+        if how is .Read { std.tasks.fiber_sleep(50_000) }
+        let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+        count_open(files)
+        fd
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        count_open(files)
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(files) { mut f => f.open -= 1 }
+        std.sys.Fs.close(move fd)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(files) { mut f =>
+            f.reading += 1
+            f.most_reading = std.num.max(f.most_reading, f.reading)
+        }
+        std.tasks.fiber_sleep(50_000)
+        std.sync.Shared.with_mutex(files) { mut f => f.reading -= 1 }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// The counts since the last call. The highest ones start again from what is open now.
+priv fn descriptors(files: std.sync.Shared<std.sync.Mutex<Descriptors>>) -> Descriptors {
+    std.sync.Shared.with_mutex(files) { mut f =>
+        let seen = f
+        f.most = f.open
+        f.most_reading = f.reading
+        seen
+    }
+}
+
+priv const READERS: u64 = 12
+priv const HANDLE_RECORDS: u64 = 24
+
+/// Whether two reads of the log from offset `from` on, a few records at a time, went well.
+priv fn read_on(log: SegmentLog, from: u64) -> bool needs { std.sys.Fs } {
+    let batch = ReadBatch.new()
+    for _ in 0..2 {
+        let at = from
+        let mark = log.watermark()
+        while at < mark {
+            if (try log.read_into(at, 2, std.u64.MAX, mut batch)).is_err() || batch.is_empty() { return false }
+            at += batch.len()
+        }
+    }
+    true
+}
+
+/// Each record has a key and is sent twice, so the writer looks keys up in rolled segments too.
+priv fn append_keyed(log: SegmentLog, from: u64, end: u64) -> bool needs { std.sys.Clock } {
+    for i in from..end {
+        for at in [i, i / 2] {
+            let done = try { let _ = log.append(segment_log.testing.keyed("s", at, "p$at"))?.wait()?; true } catch { _ => false }
+            if !done { return false }
+        }
+    }
+    true
+}
+
+@timeout(ms: 120_000)
+test "a log keeps 8 read handles, however many tasks read it" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let files = std.sync.Shared.new_mutex(Descriptors {})
+        defer std.sync.Shared.release_mutex(move files)
+        provide { CountedFs(files.share()) } {
+            SegmentLog.scoped("/log", Options { roll_bytes: 1, linger: std.time.Duration { ns: 0 } }) { log =>
+                assert append_keyed(log, 0, 12)
+                let good = std.sync.Atomic.new(0u64)
+                let _ = descriptors(files)
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for r in 0..READERS { tasks.push_linear(fork { if read_on(log, r) { let _ = good.fetch_add(1, .AcqRel) } }) }
+                    let wrote = append_keyed(log, 12, HANDLE_RECORDS)
+                    std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+                    assert wrote && good.load(.Acquire) == READERS
+                }
+                let busy = descriptors(files)
+                assert busy.most_reading >= READERS / 2
+                // A read under way can have one more. The 4 are the lock, the segments of the writer and
+                // the sealer, and the next one.
+                assert busy.most <= segment_log.engine.READ_HANDLES + busy.most_reading + 4
+
+                // After the seal only reads have files open.
+                log.seal()?
+                assert descriptors(files).open <= segment_log.engine.READ_HANDLES
+                assert read_on(log, 0)
+                let idle = descriptors(files)
+                assert idle.open == segment_log.engine.READ_HANDLES && idle.most == segment_log.engine.READ_HANDLES + 1
+            }?
+            assert descriptors(files).open == 0
+
+            let reader = LogReader.open("/log")?
+            let _ = descriptors(files)
+            for _ in 0..2 { assert (try reader.read(0, std.u64.MAX)) is .Ok(all) && all.len() == HANDLE_RECORDS }
+            let sealed = descriptors(files)
+            assert sealed.open == segment_log.engine.READ_HANDLES && sealed.most == segment_log.engine.READ_HANDLES + 1
+            reader.close()
+            assert descriptors(files).open == 0
+        }
+    }
+}

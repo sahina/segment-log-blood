@@ -1,0 +1,146 @@
+/// The first I/O error ends the writer: the cause first, then the answers, and no second try.
+namespace segment_log.poison
+
+/// Five one-record submits when two fit in a group: 0 and 1 are the group, 2 is deferred, 3 and 4
+/// are queued.
+priv fn five(log: segment_log.SegmentLog) -> Vec<str> needs { std.sys.Clock } fails { segment_log.AppendError, std.tasks.Cancelled } {
+    let inbox = segment_log.Completions.new()
+    defer inbox.close()
+    for i in 0..5u64 { log.append_to(segment_log.testing.single("s", i, "$i"), inbox, i)? }
+    let done: Vec<segment_log.Completion> = []
+    while inbox.wait(mut done)? > 0 {}
+    let words: Vec<str> = Vec.filled(5, "")
+    for d in done {
+        words[d.token] = match d.result {
+            .Ok(_) => "ok",
+            .Err(e) => match e { .Indeterminate => "indeterminate", .Poisoned => "poisoned", _ => "other" },
+        }
+    }
+    words
+}
+
+priv fn edges() -> u64 needs { std.sim.Disk } fails { std.sys.IoError } {
+    if std.sim.Disk.run(.CutState)? is .Cut { edges, .. } { edges } else { 0 }
+}
+
+priv const SMALL: segment_log.Options = segment_log.Options { group_byte_cap: 68 }
+
+/// Writes and flushes that `open` makes before the first group: found by running it.
+priv fn open_operations() -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, segment_log.OpenError } {
+    for n in 1..20u64 {
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+        let opened = try { segment_log.SegmentLog.scoped("/log", SMALL) { _ => () }?; true } catch { segment_log.OpenError.Io(_) => false, _ => ? }
+        if opened { return n - 1 }
+    }
+    0
+}
+
+test "a failed write or flush poisons the log" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let before = open_operations()?
+        assert before > 0
+        // 1 is the first group's write and 2 its flush; 3 and 4 are the second group's.
+        for step in 1..5u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: before + step, space: 0 })
+            let after_failure: u64 = 0
+            segment_log.SegmentLog.scoped("/log", SMALL) { log =>
+                let answers = five(log)?
+                if step < 3 {
+                    assert answers == ["indeterminate", "indeterminate", "poisoned", "poisoned", "poisoned"]
+                    assert log.watermark() == 0
+                } else {
+                    assert answers == ["ok", "ok", "indeterminate", "indeterminate", "poisoned"]
+                    assert log.watermark() == 2
+                }
+                let cause = segment_log.PoisonCause.Io { purpose: .Group, kind: .Other { code: 5 } }
+                assert log.poison_cause() == Option.Some(cause)
+                after_failure = edges()?
+                let refused = try { log.append(segment_log.testing.single("s", 9, "x"))?.release(); false } catch { segment_log.AppendError.Poisoned => true, _ => false }
+                assert refused
+                assert (try log.seal()).is_err()
+                let fd: std.os.Fd = std.sys.Fs.open("/log/LOCK", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                assert (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err()
+            }?
+            // No second flush and no closing frame: the disk saw nothing more.
+            assert edges()? == after_failure
+        }
+    }
+}
+
+test "a write that stops halfway acknowledges nothing" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let hit: u64 = 0
+        for n in 1..6u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: n })
+            // A short write of the segment header fails `open`.
+            let answers: Vec<str> = try { segment_log.SegmentLog.scoped("/log", SMALL) { log => five(log)? }? } catch {
+                segment_log.OpenError.Io(_) => { hit += 1; continue },
+                _ => ?,
+            }
+            let acked: Vec<str> = []
+            for i in 0..answers.len() {
+                if answers[i] == "ok" { acked.push("$i") } else { assert answers[i] == "indeterminate" || answers[i] == "poisoned" }
+            }
+            if acked.len() < 5 { hit += 1 }
+            let _ = std.sim.Disk.run(.CutCrash { seed })?
+            let payloads = segment_log.testing.read_payloads(std.sys.Fs.read(segment_log.testing.SEGMENT)?)
+            assert payloads.len() >= acked.len()
+            for i in 0..acked.len() { assert payloads[i] == acked[i] }
+        }
+        // The header and each of the three groups were hit once.
+        assert hit == 4
+    }
+}
+
+/// Two groups of two submits, then `seal` or a plain close, with the ending's operation `step`
+/// failing, or none for 0. Returns the disk operations of the whole run.
+@inline
+priv fn fail_ending(before: u64, seals: bool, step: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, segment_log.OpenError, segment_log.AppendError, segment_log.SealError, std.tasks.Cancelled } {
+    let _ = std.sim.Disk.run(.Reset)?
+    // The groups make a write and a flush each.
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if step == 0 { 0 } else { before + 4 + step }, space: 0 })
+    segment_log.SegmentLog.scoped("/log", SMALL) { log =>
+        let inbox = segment_log.Completions.new()
+        defer inbox.close()
+        for i in 0..4u64 { log.append_to(segment_log.testing.single("s", i, "$i"), inbox, i)? }
+        let done: Vec<segment_log.Completion> = []
+        while inbox.wait(mut done)? > 0 {}
+        for d in done { assert d.result.is_ok() }
+        if seals && step == 0 { log.seal()? }
+        if seals && step > 0 {
+            let first = try log.seal()
+            assert first == Result.Err(segment_log.SealError.Poisoned)
+            let cause = segment_log.PoisonCause.Io { purpose: .Seal, kind: .Other { code: 5 } }
+            assert log.poison_cause() == Option.Some(cause)
+            // A second call gives the same answer and tries nothing.
+            let operations = edges()?
+            assert (try log.seal()) == Result.Err(segment_log.SealError.Poisoned)
+            assert edges()? == operations
+            let fd: std.os.Fd = std.sys.Fs.open("/log/LOCK", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err()
+        }
+    }?
+    edges()?
+}
+
+test "a failed write or flush of the ending is not tried again" {
+    provide { segment_log.testing.Machine } {
+        let before = open_operations()?
+        // Footer, seal frame and locator, then one flush; or the close frame and its flush.
+        for (seals, steps) in [(true, 4u64), (false, 2u64)] {
+            let whole = fail_ending(before, seals, 0)?
+            for step in 1..=steps {
+                let operations = fail_ending(before, seals, step)?
+                // The failed operation is the last one.
+                assert operations == whole - steps + step - 1
+                let found = segment_log.testing.scan(std.sys.Fs.read(segment_log.testing.SEGMENT)?)
+                assert found.groups.len() == 2 && !found.refused
+            }
+        }
+    }
+}

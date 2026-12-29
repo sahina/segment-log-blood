@@ -1,0 +1,58 @@
+/// Changed and arbitrary frames: nothing panics, and what decodes encodes back to the same bytes
+/// (rust: fuzz/fuzz_targets, testing.md).
+namespace segment_log.codec
+
+/// The frame that `frame` decodes to, encoded again. Returns false when the kind has no encoder of
+/// its own here: the key frames, which are built from entries.
+priv fn encode_again(log: LogId, frame: Frame, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    match frame.body {
+        .Group(g) => {
+            let entries: Vec<Entry> = []
+            let at: u64 = 0
+            while at < g.records.len() { entries.push(next_entry(g.records, mut at)) }
+            encode_group(log, frame.epoch, frame.base_offset, g.append_time, entries, mut out)?
+        },
+        .Footer(f) => {
+            let tails: Vec<StreamTail> = []
+            let at: u64 = 0
+            while at < f.streams.len() { tails.push(next_tail(f.streams, mut at)) }
+            encode_footer(log, frame.epoch, frame.base_offset, f.key_filter_position, tails, mut out)?
+        },
+        .Seal => encode_seal(log, frame.epoch, frame.base_offset, mut out),
+        .Close => encode_close(log, frame.epoch, frame.base_offset, mut out),
+        .Locator { footer_position } => encode_locator(log, frame.epoch, frame.base_offset, footer_position, mut out),
+        .KeyFilter { .. } | .KeyIndex { .. } => return false,
+    }
+    true
+}
+
+// FUZZ-DECODER
+test "a changed frame with a right checksum is refused, or decodes to what encodes back to it" (seed: u64, mut t: std.Tape) {
+    let log = test_log()
+    let base = std.bytes.Bytes.new()
+    match t.pick(5) {
+        0 => sample_group(log, mut base)?,
+        1 => encode_footer(log, 3, 9, .Some(4096), [StreamTail { stream: std.bytes.of_str("a"), last_revision: 1, last_offset: 4, last_position: 64 }, StreamTail { stream: std.bytes.of_str("bc"), last_revision: 0, last_offset: 8, last_position: 200 }], mut base)?,
+        2 => encode_seal(log, 1, 5, mut base),
+        3 => encode_close(log, 1, 5, mut base),
+        _ => encode_locator(log, 1, 5, 64, mut base),
+    }
+    for _ in 0..200u64 {
+        let frame = copy_of(base.view_of())
+        for _ in 0..1 + t.pick(3) {
+            // The body length, the checksum and every later byte.
+            let at = t.pick(frame.len())
+            frame.set(at, t.pick(256).to_u8())
+        }
+        if t.pick(4) == 0 { frame.resize(1 + t.pick(base.len() + 40), 0) }
+        if t.pick(4) != 0 && frame.len() >= ENVELOPE_LEN { reseal(log, mut frame) }
+        match try decode(log, frame.view_of()) {
+            .Ok(decoded) => {
+                let again = std.bytes.Bytes.new()
+                if encode_again(log, decoded, mut again)? { assert std.bytes.eq(again.view_of(), frame.view_of()) }
+            },
+            .Err(_) => {},
+        }
+        let _ = proof_candidate(frame.view_of(), t.pick(20))
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "segment_log_bench"
+    version: "0.1.0"
+    entry: "segment_log_bench.append.main"
+    deps: [Dep { name: "segment_log" }]
+    ffi: Ffi { symbols: ["sched_yield"] }
+}

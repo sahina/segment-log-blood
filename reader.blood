@@ -1,0 +1,109 @@
+/// Reading a sealed log (rust: `LogReader`).
+///
+///     let reader = LogReader.open(dir)?
+///     let batch = ReadBatch.new()
+///     reader.read_into(from, 64, std.u64.MAX, mut batch)?
+///     for i in 0..batch.len() {
+///         let record = batch.get(i)
+///     }
+///     reader.close()
+///
+/// Unlike Rust's, a reader is used by one task at a time (`mut`), and must be closed.
+namespace segment_log
+
+pub linear struct LogReader {
+    priv view: segment_log.engine.SealedView
+}
+
+/// The records of one `read_into`, of a `LogReader` or a `SegmentLog`. It owns its buffers and reuses them, so a warm read allocates
+/// nothing for any record.
+pub struct ReadBatch {
+    priv buffer: segment_log.engine.SealedBatch
+}
+
+/// One record of a batch. The slices borrow the batch.
+@derive(Copy)
+pub struct RecordView {
+    pub offset: u64
+    pub revision: u64
+    pub stream: [u8]
+    pub key: Option<[u8]>
+    pub payload: [u8]
+}
+
+pub fn ReadBatch.new() -> ReadBatch {
+    ReadBatch { buffer: segment_log.engine.SealedBatch.new() }
+}
+
+pub fn ReadBatch.len(b: ReadBatch) -> u64 { b.buffer.starts.len() }
+
+pub fn ReadBatch.is_empty(b: ReadBatch) -> bool { b.buffer.starts.len() == 0 }
+
+/// Record `i`, counted from 0. Offsets in a batch follow one another.
+@inline
+pub fn ReadBatch.get(b: ReadBatch, i: u64) -> RecordView from { b } requires i < b.len() {
+    let entry = segment_log.codec.entry_at(b.buffer.entries.view_of(), b.buffer.starts[i])
+    RecordView {
+        offset: b.buffer.first + i,
+        revision: entry.revision,
+        stream: entry.stream,
+        key: entry.key,
+        payload: entry.payload,
+    }
+}
+
+/// Takes no lock and changes no file, so it works on a read-only volume. The log must be sealed.
+pub fn LogReader.open(dir: str) -> LogReader needs { std.sys.Fs, std.sys.Random } fails { OpenError } {
+    LogReader { view: segment_log.engine.open_sealed(dir, segment_log.engine.ReadLimits {})? }
+}
+
+/// As `open`, with another read window and frame table budget, which tests make small.
+priv fn open_limited(dir: str, limits: segment_log.engine.ReadLimits) -> LogReader needs { std.sys.Fs, std.sys.Random } fails { OpenError } {
+    LogReader { view: segment_log.engine.open_sealed(dir, limits)? }
+}
+
+pub fn LogReader.close(move r: LogReader) needs { std.sys.Fs } {
+    let LogReader { view } = move r
+    segment_log.engine.SealedView.close(move view)
+}
+
+pub fn LogReader.watermark(r: LogReader) -> u64 { r.view.watermark() }
+
+pub fn LogReader.stream_head(r: LogReader, stream: [u8]) -> Option<StreamHead> { r.view.stream_head(stream) }
+
+/// Fills `batch` with the records from offset `from`: at most `max`, with at most `max_bytes` of
+/// stream ids, keys and payloads, but always one record when one exists. It is empty at and past
+/// the watermark. Pass `std.u64.MAX` for no byte limit.
+pub fn LogReader.read_into(mut r: LogReader, from: u64, max: u64, max_bytes: u64, mut batch: ReadBatch) needs { std.sys.Fs } fails { ReadError } {
+    r.view.read_into(from, max, max_bytes, mut batch.buffer)?
+}
+
+pub fn LogReader.read(mut r: LogReader, from: u64, max: u64) -> Vec<Record> needs { std.sys.Fs } fails { ReadError } {
+    r.read_within(from, max, std.u64.MAX)?
+}
+
+/// As `read_into`, returning records that own their bytes.
+pub fn LogReader.read_within(mut r: LogReader, from: u64, max: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { ReadError } {
+    let out = segment_log.engine.OwnedRecords { records: Vec.new<Record>() }
+    r.view.read_into(from, max, max_bytes, mut out)?
+    let segment_log.engine.OwnedRecords { records } = move out
+    records
+}
+
+/// The batch's records, with bytes of their own.
+priv fn owned(batch: ReadBatch) -> Vec<Record> {
+    let records = Vec.with_capacity<Record>(batch.len())
+    for i in 0..batch.len() {
+        let view = batch.get(i)
+        let key: Option<Vec<u8>> = Option.None
+        if view.key is .Some(k) { key = Option.Some(std.slice.to_vec(k)) }
+        records.push(Record {
+            offset: view.offset,
+            stream: std.slice.to_vec(view.stream),
+            revision: view.revision,
+            key: move key,
+            payload: std.slice.to_vec(view.payload),
+        })
+    }
+    records
+}

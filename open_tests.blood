@@ -1,0 +1,312 @@
+/// What `open` flushes.
+namespace segment_log
+
+/// Notes the directories that are made and flushed, in order. The simulated disk makes a new directory
+/// durable at once, so no power cut there shows a missing flush of its parent.
+priv layer NotedFs(move notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        std.sync.Shared.with_mutex(notes) { mut n => n.push("made $path") }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        std.sync.Shared.with_mutex(notes) { mut n => n.push("flushed ${std.text.from_utf8_lossy(dir.view_of())}") }
+    }
+    ..
+}
+
+test "open flushes the parent of the log's directory before it makes a segment" {
+    provide { segment_log.testing.Machine } {
+        let notes = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move notes)
+        std.sys.Fs.make_dir_all("/data")?
+        provide { NotedFs(notes.share()) } {
+            SegmentLog.scoped("/data/log", Options {}) { _ => () }?
+        }
+        let seen = std.sync.Shared.with_mutex(notes) { mut n => std.mem.replace(mut n, []) }
+        assert seen == ["made /data/log", "flushed /data", "flushed /data/log"]
+    }
+}
+
+/// The answer of an open, and the calls that it made.
+priv fn probed_open(dir: str, options: Options) -> (str, Vec<segment_log.testing.FileCall>) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } {
+    let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+    defer std.sync.Shared.release_mutex(move probe)
+    let opened = provide { segment_log.testing.ProbedFs(probe.share()) } { try segment_log.engine.prepare(dir, options, segment_log.engine.Limits { log_filter: .Off }, false) }
+    let word = word_of(move opened, false)
+    (word, std.sync.Shared.with_mutex(probe) { mut p => std.mem.replace(mut p.calls, []) })
+}
+
+// OPT-VALIDATION, OPT-VALIDATION.4, OPEN-DIR, LOCK-RELEASE, ORACLE-11
+test "bad options are refused before any storage call, and a failed open lets go of the lock" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let held = segment_log.engine.take_lock("/log")?
+        let bad: Vec<Options> = [
+            Options { queue_capacity: 0 }, Options { pending_byte_budget: 0 },
+            Options { group_byte_cap: 48 }, Options { group_byte_cap: 8_388_609 },
+            Options { roll_bytes: 0 }, Options { roll_bytes: 4_194_304_001 },
+            Options { linger: std.time.Duration { ns: -1 } },
+        ]
+        for o in bad {
+            // A locked log, and one whose parent is missing.
+            for dir in ["/log", "/none/log"] {
+                let (word, calls) = probed_open(dir, o)
+                assert word == "InvalidOptions" && calls.len() == 0
+            }
+        }
+        assert probed_open("/log", Options {}).0 == "Locked"
+        std.sys.Fs.close_quiet(move held)
+        assert probed_open("/none/log", Options {}).0.starts_with("Io")
+        assert !std.sys.Fs.exists("/none")?
+
+        // The second segment is damaged at its header.
+        let first = rolled(1, false)
+        let next = segment_log.testing.draft(2, 1)
+        next.group(1, 1, false)
+        next.flip(20)
+        segment_log.testing.install("/log", [first.whole(), next.whole()])?
+        for _ in 0..2u64 { assert probed_open("/log", Options {}).0 == "Corrupt 2:0" }
+        let free: std.os.Fd = segment_log.engine.take_lock("/log")?
+        std.sys.Fs.close_quiet(move free)
+    }
+}
+
+// OPT-VALIDATION.2, OPT-VALIDATION.3, ADM-SIZE.budget
+test "options at their limits are taken, and a small budget refuses only the append" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let edge: Vec<Options> = [
+            Options { group_byte_cap: 49 }, Options { group_byte_cap: 8_388_608 },
+            Options { roll_bytes: 1 }, Options { roll_bytes: 4_194_304_000 },
+            Options { linger: std.time.Duration { ns: 0 } }, Options { queue_capacity: 1 },
+            Options { pending_byte_budget: std.u64.MAX },
+        ]
+        for i in 0..edge.len() {
+            SegmentLog.scoped("/log", edge[i].clone()) { log =>
+                assert appended(send(log, [NewRecord { stream: segment_log.testing.bytes("abcdefg"[i..i + 1]), expected: .Empty, payload: [] }])?, [position(i, 0)])
+            }?
+        }
+        SegmentLog.scoped("/log", Options { pending_byte_budget: 1 }) { log =>
+            assert log.watermark() == edge.len()
+            assert refused_as(log, [plain("z", "")]) == "too large"
+        }?
+    }
+}
+
+// ORACLE-13.summary, KEY-LIFETIME.sealed, SEALED-OPEN, HISTORY.reopen, REPAIR-BACKUP.open
+test "an open reads of an older segment only its header, summary and key filter, and of a sealed log no filter" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for seals in [false, true] {
+            let a = segment_log.testing.draft(0, 1)
+            for _ in 0..40u64 { a.group(1, 1, true) }
+            let at_a = a.roll(1)
+            let b = segment_log.testing.draft(40, 1)
+            for _ in 0..40u64 { b.group(1, 1, true) }
+            let at_b = b.roll(1)
+            let c = segment_log.testing.draft(80, 1)
+            c.group(1, 1, true)
+            if seals { let _ = c.seal(1) }
+            segment_log.testing.install("/log", [a.whole(), b.whole(), c.whole()])?
+            // What a repair keeps beside the log is not the log's.
+            std.sys.Fs.make_dir_all("/log/backup-1")?
+            std.sys.Fs.write("/log/backup-1/${segment_log.testing.name_of(0)}", b"kept")?
+            std.sys.Fs.write("/log/notes.txt", b"kept")?
+            let (word, calls) = probed_open("/log", Options {})
+            std.r#test.assert_msg(word == (if seals { "sealed 81" } else { "open 81 at 2" }), word)
+            let filters: u64 = 0
+            for call in calls {
+                assert !call.path.ends_with("kept") && !call.path.starts_with("/log/backup")
+                for (base, at) in [(0u64, at_a), (40, at_b)] {
+                    if call.op != "read" || call.path != segment_log.engine.segment_path("/log", base) { continue }
+                    let header = call.at + call.len <= segment_log.codec.HEADER_LEN
+                    // The checks of a key filter read the length of the index frame after it, and no page.
+                    let filter = call.at >= at[0] && call.at + call.len <= at[1] + segment_log.codec.ENVELOPE_LEN + segment_log.codec.BODY_HEADER_LEN
+                    if filter { filters += 1 }
+                    std.r#test.assert_msg(header || filter || call.at >= at[2], "read ${call.at}+${call.len} of segment $base")
+                }
+            }
+            assert (filters > 0) == !seals
+            assert std.sys.Fs.read("/log/backup-1/${segment_log.testing.name_of(0)}")? == b"kept" && std.sys.Fs.read("/log/notes.txt")? == b"kept"
+        }
+    }
+}
+
+priv fn capacity_after_open(roll_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Random } fails { OpenError } {
+    let core = segment_log.engine.prepare("/log", Options { roll_bytes }, segment_log.engine.Limits { log_filter: .Off }, false)?
+    let room = core.machine.with { mut m => if m is .Some(w) { w.keys.active.capacity() } else { 0 } }
+    segment_log.engine.free(move core)
+    room
+}
+
+// KEY-MEMORY.hints
+test "the active key map has room for as many keys as the newest sealed segment has, or as fit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let a = segment_log.testing.draft(0, 1)
+        for _ in 0..5u64 { a.group(1, 2000, true) }
+        let _ = a.roll(1)
+        let b = segment_log.testing.draft(10_000, 1)
+        b.group(1, 2000, true)
+        let _ = b.roll(1)
+        let c = segment_log.testing.draft(12_000, 1)
+        c.group(1, 10, true)
+        segment_log.testing.install("/log", [a.whole(), b.whole(), c.whole()])?
+        let room = capacity_after_open(64 * 1024 * 1024)?
+        std.r#test.assert_msg(room >= 2000 && room < 10_000, "$room")
+        segment_log.testing.install("/log", [a.whole()])?
+        let few = capacity_after_open(100 * (segment_log.codec.ENTRY_HEADER_LEN + 1))?
+        std.r#test.assert_msg(few >= 100 && few < 1000, "$few")
+    }
+}
+
+/// Groups of one record whose frames have different lengths, and where the last one starts.
+priv fn uneven() -> segment_log.testing.Draft {
+    let d = segment_log.testing.draft(0, 1)
+    for n in [3u64, 40, 0, 25] { d.group_of(1, 0, [Vec.filled(n, n.to_u8())], false) }
+    d
+}
+
+priv fn windowed(window: u64) -> segment_log.engine.Limits { segment_log.engine.Limits { log_filter: .Off, read: segment_log.engine.ReadLimits { window } } }
+
+// OPEN-SCAN-WINDOWS.crash, OPEN-SCAN-WINDOWS.torn
+test "every read window gives the same log, whole or torn" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let whole = uneven()
+        let bytes = whole.bytes()
+        let start = whole.groups[3]
+        let wrong = bytes.clone()
+        wrong[bytes.len() - 1] = wrong[bytes.len() - 1] ^ 1
+        let files: Vec<Vec<u8>> = [bytes.clone(), wrong]
+        for torn in [0u64, 1, 7, 8, 9, 31, 32, bytes.len() - start - 1] { files.push(std.slice.to_vec(bytes[0..start + torn])) }
+        for i in 0..files.len() {
+            let kept: u64 = if i == 0 { 4 } else { 3 }
+            let end = if i == 0 { bytes.len() } else { start }
+            for window in 32..=bytes.len() {
+                segment_log.testing.install("/log", [segment_log.testing.File { base: 0, bytes: files[i].clone() }])?
+                let word = open_only(Options {}, windowed(window), false)
+                std.r#test.assert_msg(word == "open $kept at 2", "file $i, window $window: $word")
+                assert std.slice.eq(segment_log.testing.files_in("/log")?[0].bytes.view_of(), bytes[0..end])
+            }
+        }
+    }
+}
+
+// OPEN-SCAN-WINDOWS.reads
+test "an open reads a segment of small groups a window at a time" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let window: u64 = 4096
+        let d = segment_log.testing.draft(0, 1)
+        for i in 0..3000u64 { d.group_of(1, 0, [Vec.filled(if i == 1500 { 3 * window } else { 16 }, 7u8)], false) }
+        let small = d.groups[1] - d.groups[0]
+        segment_log.testing.install("/log", [d.whole()])?
+        let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let opened = provide { segment_log.testing.ProbedFs(probe.share()) } { try segment_log.engine.prepare("/log", Options {}, windowed(window), false) }
+        assert word_of(move opened, false) == "open 3000 at 2"
+        let reads: u64 = 0
+        std.sync.Shared.with_mutex(probe) { mut p => for c in p.calls { if c.op == "read" { reads += 1 } } }
+        // Two reads look at the header. The long group takes two, and one more can follow it.
+        let most = (3000 * small + window - small - 1) / (window - small) + 1 + 2 + 2
+        std.r#test.assert_msg(reads <= most, "$reads reads, at most $most")
+    }
+}
+
+// OPEN-DAMAGE-FOLLOWED.far
+@timeout(ms: 120_000)
+test "a group more than 32 MiB past the damage still proves it" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        // Three groups that no writer of this limit is refused, the first two damaged.
+        let d = segment_log.testing.draft(0, 1)
+        d.group(1, 1, false)
+        for _ in 0..5u64 { d.group_of(1, 0, [Vec.filled(7 * 1024 * 1024, 0u8)], false) }
+        let last = d.file.len()
+        d.group(1, 1, false)
+        for i in 1..6u64 { d.flip(d.groups[i] + 40) }
+        assert last - d.groups[1] > 32 * 1024 * 1024
+        segment_log.testing.install("/log", [d.whole()])?
+        let want = "Corrupt 0:${d.groups[1]}"
+        assert open_only(Options {}, segment_log.engine.Limits { log_filter: .Off }, false) == want
+        assert reader_word(false) == want
+        assert segment_log.testing.files_in("/log")?[0].bytes.len() == d.file.len()
+    }
+}
+
+// RECOVERY-FIXTURES.4gib
+test "a newest segment of 4 GiB is refused and stays as it is" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let d = segment_log.testing.draft(0, 1)
+        d.group(1, 1, false)
+        segment_log.testing.install(dir, [d.whole()])?
+        let path = segment_log.engine.segment_path(dir, 0)
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // A hole: it takes no room on the disk.
+        std.sys.Fs.truncate(fd, 1 << 32)?
+        assert word_of(try segment_log.engine.prepare(dir, Options {}, segment_log.engine.Limits { log_filter: .Off }, false), false) == "Corrupt 0:4294967296"
+        let read = match move try LogReader.open(dir) { .Err(e) => error_word(e), .Ok(r) => { r.close(); "open" } }
+        assert read == "Corrupt 0:4294967296"
+        assert std.sys.Fs.size(fd)? == 1 << 32
+    }
+}
+
+// Rust's `Path::parent` leaves a last "." out, so `x/.` names `x` and its parent holds that name.
+test "open flushes the parent of the directory however its path ends" {
+    provide { segment_log.testing.Machine } {
+        for (dir, parent) in [
+            ("x", ""), ("x/", ""), ("x//", ""), ("./x", "."), (".", ""), ("./.", ""), ("a/../x", "a/.."), ("x/..", "x"),
+            ("x/.", ""), ("x/./", ""), ("x/./.", ""), ("/a/b/.", "/a"), ("/a", "/"), ("/", "/"), ("/.", "/"),
+        ] {
+            std.r#test.assert_msg(segment_log.engine.parent_dir(dir) == parent, "$dir: ${segment_log.engine.parent_dir(dir)}")
+        }
+        let notes = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move notes)
+        for dir in ["/up/log", "/up/log/", "/up/log/.", "/up/log/./", "/up/log/./."] {
+            // The caller made the directory, and may not have flushed its name.
+            std.sys.Fs.remove_tree("/up")?
+            std.sys.Fs.make_dir_all("/up/log")?
+            // The first open makes a segment and the second recovers it.
+            for want in [["flushed /up", "flushed $dir"], ["flushed $dir", "flushed /up"]] {
+                provide { NotedFs(notes.share()) } {
+                    SegmentLog.scoped(dir, Options {}) { _ => () }?
+                }
+                let seen = std.sync.Shared.with_mutex(notes) { mut n => std.mem.replace(mut n, []) }
+                std.r#test.assert_msg(seen == want, "$dir: $seen")
+            }
+        }
+    }
+}
+
+/// The mode of each file that is created.
+priv layer ModedFs(move notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        std.sync.Shared.with_mutex(notes) { mut n => n.push("${std.text.from_utf8_lossy(path.view_of())} $mode") }
+        fd
+    }
+    ..
+}
+
+// The simulated disk has no modes, so this asks what `open` passes: 0666, for the umask to cut.
+test "open creates the lock and the segments with Rust's mode" {
+    provide { segment_log.testing.Machine } {
+        let notes = std.sync.Shared.new_mutex(Vec.new<str>())
+        defer std.sync.Shared.release_mutex(move notes)
+        provide { ModedFs(notes.share()) } {
+            SegmentLog.scoped("/log", Options {}) { _ => () }?
+        }
+        let seen = std.sync.Shared.with_mutex(notes) { mut n => std.mem.replace(mut n, []) }
+        assert seen == ["/log/LOCK 438", "/log/00000000000000000000.seg 438"]
+    }
+}
+
+// Rust creates `LOCK` only where nothing has its name, and a dangling link has it.
+test "a lock that is a dangling link is an I/O error, and nothing is made where it points" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/log")?
+        std.sys.Fs.symlink("/elsewhere", "/log/LOCK")?
+        assert word_of(try segment_log.engine.prepare("/log", Options {}, segment_log.engine.Limits {}, false), true) == "Io"
+        assert !std.sys.Fs.exists("/elsewhere")?
+        assert segment_log.engine.segment_bases("/log")?.len() == 0
+    }
+}

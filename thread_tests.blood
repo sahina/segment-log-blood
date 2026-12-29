@@ -1,0 +1,60 @@
+/// The thread driver on the real file system. These run natively.
+namespace segment_log.thread
+
+priv fn all_wait(log: segment_log.SegmentLog, callers: u64, rounds: u64) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let ok = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for c in 0..callers {
+            tasks.push_linear(fork {
+                for i in 0..rounds {
+                    let done = try { log.append(segment_log.testing.single("c$c", i, "x"))?.wait()?; true } catch { _ => false }
+                    if done { let _ = ok.fetch_add(1, .AcqRel) }
+                }
+            })
+        }
+        std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+    }
+    ok.load(.Acquire)
+}
+
+@timeout(ms: 60_000)
+test "more blocked callers than carrier threads all get answers" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert std.tasks.Tasks.carrier_limit() < 1000
+        let owner = segment_log.SegmentLog.open(dir.join("log")?, segment_log.Options {})?
+        let ok = all_wait(owner.log, 1000, 3)
+        let mark = owner.log.watermark()
+        owner.close()
+        assert ok == 3000 && mark == 3000
+        let file = std.sys.Fs.read(dir.join("log/00000000000000000000.seg")?)?
+        assert segment_log.testing.read_payloads(file).len() == 3000
+    }
+}
+
+/// Whether a second opener can take the log's lock now.
+priv fn lock_is_free(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    free
+}
+
+@timeout(ms: 30_000)
+test "close joins the writer, commits the queue and releases the lock" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lock = dir.join("log/LOCK")?
+        let owner = segment_log.SegmentLog.open(dir.join("log")?, segment_log.Options {})?
+        let sent = try { owner.log.append(segment_log.testing.single("s", 0, "x"))?.release(); true } catch { _ => false }
+        let held = !(try { lock_is_free(lock)? } catch { _ => true })
+        owner.close()
+        assert sent && held
+        assert lock_is_free(lock)?
+        let file = std.sys.Fs.read(dir.join("log/00000000000000000000.seg")?)?
+        assert segment_log.testing.read_payloads(file) == ["x"]
+    }
+}

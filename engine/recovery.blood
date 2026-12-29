@@ -1,0 +1,183 @@
+/// Takes up a log that has segments, so that a writer can go on (rust: engine/recovery.rs).
+///
+/// The order matters. Everything is read and checked first (`survey`, then the key filters), so a log
+/// that is refused keeps every byte, except that a torn newest header is removed before. Then the
+/// second-newest segment is made whole, then the newest is cut at its last valid frame, and that frame
+/// is written again and flushed: a flush that failed before the crash may have left it in memory only,
+/// and its records are about to be shown as durable (rust: ADR 0015).
+namespace segment_log.engine
+
+pub linear struct Recovered {
+    pub log: segment_log.codec.LogId
+    pub published: Published
+    /// `.None` for a sealed log.
+    pub machine: Option<Machine>
+}
+
+/// The smallest record with a key, so `roll_bytes / MIN_KEYED_ENTRY` keys fill a segment.
+priv const MIN_KEYED_ENTRY: u64 = segment_log.codec.ENTRY_HEADER_LEN + 1
+
+/// Recovers the log in `dir`, whose lock the caller holds. `.None` when it has no segment. `width`
+/// and `work` are `read_segments_of`'s.
+pub fn recover(dir: str, roll_bytes: u64, limits: Limits, map_key: std.crypto.SipKey, width: u64, work: (move Vec<OpenJob>) -> Vec<OpenAnswer>) -> Option<Recovered> needs { std.sys.Fs } fails { segment_log.OpenError } {
+    try { recover_log(dir, roll_bytes, limits, map_key, width, work)? } catch {
+        std.sys.IoError { kind, path } => fail segment_log.OpenError.Io(std.sys.IoError { kind, path }),
+        _ => ?,
+    }
+}
+
+priv fn recover_log(dir: str, roll_bytes: u64, limits: Limits, map_key: std.crypto.SipKey, width: u64, work: (move Vec<OpenJob>) -> Vec<OpenAnswer>) -> Option<Recovered> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let bases = segment_bases(dir)?
+    if bases.len() > 0 {
+        // A crash cut its creation short, so it never held a record. This is the only file that an
+        // open removes.
+        let newest = segment_path(dir, bases[bases.len() - 1])
+        if is_torn_header(newest)? {
+            std.sys.Fs.remove(newest)?
+            sync_directory(dir)?
+            let _ = try bases.pop()
+        }
+    }
+    if bases.len() == 0 { return .None }
+    let found = survey(dir, bases, limits, map_key, width, work)?
+    let is_sealed = found.newest.ending is .Sealed
+    if !is_sealed && found.epoch == std.u64.MAX { fail .Exhausted }
+    // The last step before any change, so that a bad key filter changes no file.
+    let OpenAnswer { headers: _, looks: _, keys: sealed_keys, failure } = read_segments_of(dir, .Keys(found.hash.log), whole_segments(found), width, work)
+    if failure is .Some(e) { fail e }
+    finish_older(dir, found, mut sealed_keys)?
+
+    let Survey { hash, published, sealed: _, epoch: found_epoch, append_time, newest_header, newest, pending: _ } = move found
+    let base = published.newest.base
+    let path = segment_path(dir, base)
+    let file: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let older = newest_header.version < segment_log.codec.FORMAT_VERSION
+    rewrite_tail(file, newest_header, newest)?
+    sync_directory(dir)?
+    sync_directory(parent_dir(dir))?
+    if is_sealed {
+        std.sys.Fs.close_quiet(move file)
+        return .Some(Recovered { log: hash.log, published: move published, machine: .None })
+    }
+
+    let epoch = found_epoch + 1
+    let next = published.watermark
+    let SegmentScan { end, ending, tail, tail_at: _, ends_with_close, time: _, tails, footer_body, keys } = move newest
+    // A writer never appends to a segment of an older format version. One with only a header has just
+    // become one of this version. One with groups is closed in its own, by the new writer.
+    let closing = older && !(ending is .Rolled { .. }) && tail.len() > 0
+    if closing {
+        let entries = keys.index_entries(hash)
+        let run = roll_run(hash.log, base, epoch, next, end, tails, mut entries)
+        if write_frames(file, end, run) is .Some(kind) { fail std.sys.IoError { kind, path } }
+        sealed_keys.push(written_keys(base, next, end, run, entries.len()))
+    }
+    let rolls = closing || ending is .Rolled { .. }
+    // The highest epoch that a frame of the newest segment has, or will have.
+    published.newest.epoch_high = if ending is .Rolled { .. } { found_epoch } else { epoch }
+    let active_keys = if rolls { KeyMap.new(map_key) } else { move keys }
+    if sealed_keys.len() > 0 {
+        // As at a roll, the segment likely gets as many keys as the one before it, but no more than fit.
+        active_keys.reserve(std.num.min(sealed_keys[sealed_keys.len() - 1].count(), roll_bytes / MIN_KEYED_ENTRY))
+    }
+    let active = if rolls { new_active(next, std.SecureMap.with_key(map_key)) } else { Active { base, length: end, ends_with_close, tails: move tails, footer_body } }
+    if rolls {
+        let successor = create_segment(dir, hash.log, next, epoch)?
+        std.sys.Fs.close_quiet(std.mem.replace(mut file, move successor))
+        let _ = publish_roll(mut published, epoch)
+    } else {
+        // This build's version, from its creation or from the rewritten header.
+        published.newest.closes = true
+    }
+    let machine = Machine {
+        file: move file
+        active: move active
+        keys: Keys.new(hash, move active_keys, move sealed_keys)
+        log: hash.log
+        epoch
+        append_time
+        pending: std.SecureMap.with_key(map_key)
+        map_key
+        sealing: false
+    }
+    .Some(Recovered { log: hash.log, published: move published, machine: .Some(move machine) })
+}
+
+priv fn sync_directory(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+
+/// The segments that have their closing run on disk, oldest first. A writer needs their keys.
+priv fn whole_segments(found: Survey) -> Vec<SealedSummary> {
+    let all: Vec<SealedSummary> = []
+    // A sealed log never checks a key again.
+    if found.newest.ending is .Sealed { return all }
+    let whole = if found.pending is .Some(_) { found.sealed.len() - 1 } else { found.sealed.len() }
+    for i in 0..whole { all.push(found.sealed[i]) }
+    if found.newest.ending is .Rolled { footer_at } {
+        all.push(SealedSummary { base: found.published.newest.base, next: found.published.watermark, filter_at: found.newest.tail_at, footer_at })
+    }
+    all
+}
+
+/// Reads a segment's key filter through `bytes`. The key index after it must end where the footer starts.
+pub fn load_keys(path: str, log: segment_log.codec.LogId, s: SealedSummary, mut bytes: std.bytes.Bytes) -> SealedKeys needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !frame_before(fd, path, s.filter_at, s.footer_at, mut bytes)? { fail .Corrupt { segment: s.base, position: s.filter_at } }
+    let .Ok(frame) = try segment_log.codec.decode(log, bytes.view_of()) else { fail .Corrupt { segment: s.base, position: s.filter_at } }
+    let .KeyFilter { count, filter, padding: _ } = frame.body else { fail .Corrupt { segment: s.base, position: s.filter_at } }
+    let keys = SealedKeys.new(s.base, s.next, s.filter_at, bytes.len(), segment_log.codec.KeyFilter.load(count, filter))
+    let pages = segment_log.codec.page_count(count)
+    let aligned = pages == 0 || keys.pages_at() % segment_log.codec.PAGE_SIZE == 0
+    if frame.base_offset != s.next || !aligned || keys.pages_at() + segment_log.codec.PAGE_SIZE * pages != s.footer_at { fail .Corrupt { segment: s.base, position: s.filter_at } }
+    keys
+}
+
+/// Makes the closing run of the second-newest segment durable, before the log can roll past it.
+priv fn finish_older(dir: str, found: Survey, mut keys: Vec<SealedKeys>) needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    if found.sealed.len() == 0 || !(found.newest.ending is .Groups || found.newest.ending is .Stopped) { return }
+    let s = found.sealed[found.sealed.len() - 1]
+    let path = segment_path(dir, s.base)
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if found.pending is .Some(r) {
+        if r.length > r.start { std.sys.Fs.truncate(fd, r.start)? }
+        if write_frames(fd, r.start, r.run) is .Some(kind) { fail std.sys.IoError { kind, path } }
+        keys.push(written_keys(s.base, s.next, r.start, r.run, r.keys))
+        return
+    }
+    // The sealer may have died before the flush of the footer and the locator. Its key frames were
+    // flushed before it wrote them.
+    let length = std.sys.Fs.size(fd)?
+    let bytes = std.bytes.Bytes.new()
+    read_known(fd, path, s.footer_at, if length > s.footer_at { length - s.footer_at } else { 0 }, mut bytes)?
+    // These bytes go into a sealed segment, so this read of them is checked again.
+    if !is_summary(found.hash.log, bytes.view_of(), s.footer_at) { fail .Corrupt { segment: s.base, position: s.footer_at } }
+    let _ = std.sys.Fs.write_at(fd, s.footer_at, bytes.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Whether `bytes` is a footer and a locator that says it is at `footer_at`.
+priv fn is_summary(log: segment_log.codec.LogId, bytes: [u8], footer_at: u64) -> bool {
+    if bytes.len() < segment_log.codec.LOCATOR_LEN { return false }
+    let split = bytes.len() - segment_log.codec.LOCATOR_LEN
+    let .Ok(footer) = try segment_log.codec.decode(log, bytes[0..split]) else { return false }
+    let .Ok(locator) = try segment_log.codec.decode(log, bytes[split..]) else { return false }
+    let .Locator { footer_position } = locator.body else { return false }
+    footer.body is .Footer(_) && footer_position == footer_at
+}
+
+/// Cuts the newest segment after its last valid frame. Then writes the end of what stays again, the
+/// same bytes at the same place, and flushes it. With no frame at all that is the header, which gets
+/// this build's version.
+priv fn rewrite_tail(file: std.os.Fd, header: segment_log.codec.Header, newest: SegmentScan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if newest.ending is .Stopped { std.sys.Fs.truncate(file, newest.end)? }
+    if newest.tail.len() > 0 {
+        let _ = std.sys.Fs.write_at(file, newest.tail_at, newest.tail.view_of())?
+    } else {
+        let bytes = std.bytes.Bytes.with_capacity(segment_log.codec.HEADER_LEN)
+        put_segment_header(mut bytes, segment_log.codec.LogId.new(header.log_id), header.base_offset, header.epoch)
+        let _ = std.sys.Fs.write_at(file, 0, bytes.view_of())?
+    }
+    std.sys.Fs.sync(file, .Stable)?
+}

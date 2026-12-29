@@ -1,0 +1,146 @@
+/// The task that ends rolled segments (rust: engine/writer.rs, `build` and `write_run`).
+///
+/// Sorting a segment's keys and flushing its closing run take long, so they do not hold up the
+/// groups that go to the next segment. The writer hands over one segment at a time and collects the
+/// result before it hands over another, so at most one closing run is ever missing or torn, and
+/// recovery has one case to rebuild.
+namespace segment_log.engine
+
+/// A rolled segment, once its successor is durable. Nobody else writes its file.
+pub linear struct SealJob {
+    pub file: std.os.Fd
+    pub log: segment_log.codec.LogId
+    pub epoch: u64
+    pub base: u64
+    /// The successor's base offset.
+    pub next: u64
+    /// Where the groups end and the closing run starts.
+    pub filter_at: u64
+    pub tails: std.SecureMap<Vec<u8>, Tail>
+    pub keys: std.sync.Shared<KeyMap>
+    pub hash: KeyHash
+}
+
+/// How the writer and the sealer talk. Semaphores, because a channel's `recv` ends when the scope of
+/// `SegmentLog.scoped` is cancelled, and a closing run must be finished and collected even then.
+pub struct Sealer {
+    priv job: std.sync.Mutex<Option<SealJob>>
+    /// A permit for each job, and one with no job to end the sealer.
+    priv ready: std.sync.Semaphore
+    /// The result of the job that `done` has a permit for.
+    priv result: std.sync.Mutex<Option<Result<SealedKeys, std.sys.IoKind>>>
+    priv done: std.sync.Semaphore
+    pub started: std.sync.WaitFlag
+}
+
+pub fn Sealer.new() -> Sealer {
+    Sealer {
+        job: std.sync.Mutex.new(Option<SealJob>.None)
+        ready: std.sync.Semaphore.new(0)
+        result: std.sync.Mutex.new(Option<Result<SealedKeys, std.sys.IoKind>>.None)
+        done: std.sync.Semaphore.new(0)
+        started: std.sync.WaitFlag.new()
+    }
+}
+
+pub fn Sealer.free(move s: Sealer) needs { std.sys.Fs } {
+    let Sealer { job, ready: _, result, done: _, started } = move s
+    match move std.sync.Mutex.into_inner(move job) {
+        .Some(j) => discard(move j),
+        .None => {},
+    }
+    let _ = std.sync.Mutex.into_inner(move result)
+    std.sync.WaitFlag.close(move started)
+}
+
+priv fn discard(move job: SealJob) needs { std.sys.Fs } {
+    let SealJob { file, log: _, epoch: _, base: _, next: _, filter_at: _, tails: _, keys, hash: _ } = move job
+    std.sync.Shared.release(move keys)
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// Hands over a segment. The writer must have collected the one before.
+pub fn Sealer.give(s: Sealer, move job: SealJob) needs { std.sys.Fs } {
+    let slot = Option.Some(move job)
+    s.job.with { mut j =>
+        assert j is .None
+        std.mem.swap(mut j, mut slot)
+    }
+    match move slot { .Some(j) => discard(move j), .None => {} }
+    s.ready.release(1)
+}
+
+/// Ends the sealer after the job it has, if any.
+pub fn Sealer.quit(s: Sealer) { s.ready.release(1) }
+
+/// Whether the job is over. With `wait` it always is.
+pub fn Sealer.finished(s: Sealer, wait: bool) -> bool {
+    if !wait { return s.done.try_acquire_one() }
+    s.done.acquire(1)
+    true
+}
+
+/// The result of the job that `finished` told of: the segment's keys as they are on disk now, or why
+/// they are not.
+pub fn Sealer.take_result(s: Sealer) -> Option<Result<SealedKeys, std.sys.IoKind>> {
+    s.result.with { mut r => std.mem.replace(mut r, Option.None) }
+}
+
+/// Runs until the writer calls `quit`. Both drivers call it once, beside `run`.
+pub fn run_sealer(core: Core) needs { std.sys.Fs } {
+    let s: view Sealer = core.sealer
+    s.started.notify_all()
+    loop {
+        s.ready.acquire(1)
+        let job = s.job.with { mut j => std.mem.replace(mut j, Option.None) }
+        let result = match move job {
+            .Some(j) => write_run(move j),
+            .None => return,
+        }
+        let slot = Option.Some(move result)
+        s.result.with { mut r => std.mem.swap(mut r, mut slot) }
+        s.done.release(1)
+    }
+}
+
+/// Writes the closing run after the groups. The key frames are durable before the footer and the
+/// locator exist, so a valid locator and footer prove the whole run to an open that reads only them.
+/// Returns the first failure and does nothing after it.
+priv fn write_run(move job: SealJob) -> Result<SealedKeys, std.sys.IoKind> needs { std.sys.Fs } {
+    let SealJob { file, log, epoch, base, next, filter_at, tails, keys, hash } = move job
+    let entries = std.sync.Shared.with(keys) { k => k.index_entries(hash) }
+    std.sync.Shared.release(move keys)
+    let run = roll_run(log, base, epoch, next, filter_at, tails, mut entries)
+    let failure = write_frames(file, filter_at, run)
+    std.sys.Fs.close_quiet(move file)
+    if failure is .Some(kind) { return .Err(kind) }
+    .Ok(written_keys(base, next, filter_at, run, entries.len()))
+}
+
+/// The keys of the segment at offsets `base..next` whose closing run, now durable, is `run`. It names
+/// `keys` keys.
+pub fn written_keys(base: u64, next: u64, filter_at: u64, run: RollRun, keys: u64) -> SealedKeys {
+    // The frame's body after its header: fences and blocks, then padding.
+    let body = segment_log.codec.ENVELOPE_LEN + segment_log.codec.BODY_HEADER_LEN
+    let filter = run.key_frames.view_range(body, body + segment_log.codec.filter_size(keys))
+    SealedKeys.new(base, next, filter_at, run.filter_len, segment_log.codec.KeyFilter.load(keys, filter))
+}
+
+/// Writes `run` at `filter_at` in two steps. A crash leaves a run that an open proves from its locator
+/// and footer, or cuts, or builds again. Recovery writes its runs here too.
+pub fn write_frames(file: std.os.Fd, filter_at: u64, run: RollRun) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    let key_frames = run.key_frames.view_of()
+    let index_at = filter_at + run.filter_len
+    let footer_at = filter_at + key_frames.len()
+    try {
+        let _ = std.sys.Fs.write_at(file, filter_at, key_frames[0..run.filter_len])?
+        let _ = std.sys.Fs.write_at(file, index_at, key_frames[run.filter_len..])?
+        std.sys.Fs.sync(file, .Stable)?
+        let _ = std.sys.Fs.write_at(file, footer_at, run.footer.view_of())?
+        let _ = std.sys.Fs.write_at(file, footer_at + run.footer.len(), run.locator.view_of())?
+        std.sys.Fs.sync(file, .Stable)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Some(kind),
+    }
+}

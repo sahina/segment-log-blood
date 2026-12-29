@@ -1,0 +1,207 @@
+/// The log-wide key filter: it covers every sealed segment, and nothing depends on it. With them the
+/// tests of key indexes that are too long for the simulated machine.
+namespace segment_log
+
+priv fn numbered(n: u64) -> NewRecord { under("key-$n", "s$n", "$n") }
+
+/// Keys `from..to` in submits of `each`.
+priv fn append_numbered(log: SegmentLog, from: u64, to: u64, each: u64) -> bool needs { std.sys.Clock } fails { AppendError } {
+    let at = from
+    while at < to {
+        let end = std.num.min(at + each, to)
+        if !appended(send(log, Vec.from_fn(end - at) { i => numbered(at + i) })?, Vec.from_fn(end - at) { i => position(at + i, 0) }) { return false }
+        at = end
+    }
+    true
+}
+
+priv fn retry_numbered(log: SegmentLog, from: u64, to: u64, each: u64) -> bool needs { std.sys.Clock } fails { AppendError } {
+    let at = from
+    while at < to {
+        let end = std.num.min(at + each, to)
+        if !matched(send(log, Vec.from_fn(end - at) { i => numbered(at + i) })?, Vec.from_fn(end - at) { i => position(at + i, 0) }) { return false }
+        at = end
+    }
+    true
+}
+
+priv fn filter_size(log: SegmentLog) -> (u64, u64) { std.sync.Shared.with(log.core) { c => segment_log.engine.filter_size_now(c) } }
+
+priv const NO_LINGER: std.time.Duration = std.time.Duration { ns: 0 }
+
+@timeout(ms: 60_000)
+test "the log's key filter covers every sealed segment, with 8 bits for each key at least" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let core = segment_log.engine.prepare(root.join("log")?, Options { roll_bytes: 1, linger: NO_LINGER }, segment_log.engine.Limits { log_filter: .Inline }, false)?
+        drive(move core) { log =>
+            let next: u64 = 0
+            let sealed_keys: u64 = 0
+            for keys in [1u64, 1, 3, 9, 27, 81, 243, 2, 2] {
+                // Its roll waits for the closing run of the segment before the one that it ends.
+                let had = next
+                assert append_numbered(log, next, next + keys, keys)?
+                next += keys
+                assert retry_numbered(log, 0, next, 50)?
+                let (in_filter, bits) = filter_size(log)
+                assert bits >= 8 * in_filter && in_filter <= had && in_filter >= sealed_keys
+                sealed_keys = in_filter
+            }
+            // Seven segments are sealed for sure.
+            assert log.filtered_segments() >= 7 && sealed_keys >= 365
+            assert send(log, [under("key-0", "s0", "x")])? == Result.Err(.KeyConflict { index: 0 })
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "the filter has the keys past the builder's first read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        // One read takes 64 pages of 255 keys.
+        let keys: u64 = 64 * 255 + 200
+        let core = segment_log.engine.prepare(root.join("log")?, Options { roll_bytes: 50 * keys, linger: NO_LINGER }, segment_log.engine.Limits { log_filter: .Inline }, false)?
+        drive(move core) { log =>
+            let n: u64 = 0
+            while std.sys.Fs.list(root.join("log")?)?.len() < 3 {
+                assert append_numbered(log, n, n + 500, 500)?
+                n += 500
+            }
+            assert n - 500 > keys
+            // Collects the closing run.
+            while log.filtered_segments() == 0 {
+                assert append_numbered(log, n, n + 1, 1)?
+                n += 1
+            }
+            assert retry_numbered(log, 0, n, 100)?
+        }
+    }
+}
+
+/// Waits until the filter covers `segments`, for ten seconds at most.
+priv fn wait_for_filter(log: SegmentLog, segments: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..10_000u64 {
+        if log.filtered_segments() >= segments { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    false
+}
+
+@timeout(ms: 60_000)
+test "the builder's thread comes to cover every sealed segment, and the seal ends it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let owner = SegmentLog.open(root.join("log")?, Options { roll_bytes: 2000, linger: NO_LINGER })?
+        let good = try {
+            let first = append_numbered(owner.log, 0, 3000, 20)?
+            // Every segment but the newest two is sealed and collected.
+            let segments = std.sys.Fs.list(root.join("log")?)?.len() - 1
+            let covered = segments > 30 && wait_for_filter(owner.log, segments - 2)
+            let again = retry_numbered(owner.log, 0, 3000, 200)? && append_numbered(owner.log, 3000, 3100, 20)?
+            first && covered && again && (try owner.log.seal()).is_ok()
+        } catch { AppendError.Poisoned | AppendError.Full => false, _ => false }
+        owner.close()
+        assert good
+        let reader = LogReader.open(root.join("log")?)?
+        let count = reader.watermark()
+        reader.close()
+        assert count == 3100
+    }
+}
+
+test "a filter build that fails costs no answer" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for damage in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            // Nobody runs the builder here but `build_now`.
+            let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, segment_log.engine.Limits {}, false)?
+            drive_without_builder(move core) { log =>
+                assert append_numbered(log, 0, 5, 1)?
+                if damage {
+                    // Segment 1's page. No key below is in it.
+                    let l = layout_of(1)?
+                    overwrite(segment_file(1), l.pages + 3, flipped(l, l.pages + 3))?
+                } else { fail_read(2)? }
+                std.sync.Shared.with(log.core) { c => segment_log.engine.build_now(c) }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                // It had one segment, and stays with it.
+                assert log.filtered_segments() == 1
+                assert append_numbered(log, 5, 8, 1)?
+                std.sync.Shared.with(log.core) { c => segment_log.engine.build_now(c) }
+                assert log.filtered_segments() == 1
+                assert matched(send(log, [numbered(0)])?, [position(0, 0)])
+                assert retry_numbered(log, 2, 8, 2)?
+                assert send(log, [under("key-3", "s3", "x")])? == Result.Err(.KeyConflict { index: 0 })
+                assert log.poison_cause() is .None
+            }
+        }
+    }
+}
+
+/// `drive` without the builder.
+@inline
+priv fn drive_without_builder<R>(move core: segment_log.engine.Core, body: SegmentLog -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { E } {
+    let log = new_log(move core)
+    defer release_log(move log)
+    scope {
+        let sealer = fork { run_sealer(log) }
+        let writer = fork { run_writer(log) }
+        defer {
+            stop_log(log)
+            std.tasks.Task.join_ok(move writer)
+            std.tasks.Task.join_ok(move sealer)
+        }
+        await_running(log)
+        body(log)?
+    }
+}
+
+/// The path of the segment that starts at 0, in `dir`.
+priv fn first_segment(dir: str) -> str { std.path.join(dir, segment_log.testing.name_of(0)) }
+
+@timeout(ms: 60_000)
+test "keys with one hash are found on both sides of a key index page boundary" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let core = segment_log.engine.prepare(root.join("log")?, Options { roll_bytes: 1, linger: NO_LINGER }, segment_log.engine.Limits { key_hash_mask: 0 }, false)?
+        drive(move core) { log =>
+            assert append_numbered(log, 0, 300, 300)?
+            assert append_numbered(log, 300, 303, 1)?
+            for n in [0u64, 1, 253, 254, 255, 256, 299, 301] {
+                assert matched(send(log, [numbered(n)])?, [position(n, 0)])
+                assert send(log, [under("key-$n", "s", "$n")])? == Result.Err(.KeyConflict { index: 0 })
+            }
+            assert append_numbered(log, 303, 304, 1)?
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a damaged second page of a key index poisons the log only for a key that needs it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let core = segment_log.engine.prepare(dir, Options { roll_bytes: 1, linger: NO_LINGER }, segment_log.engine.Limits { log_filter: .Off }, false)?
+        drive(move core) { log =>
+            assert append_numbered(log, 0, 300, 300)?
+            assert append_numbered(log, 300, 303, 1)?
+            let file = std.sys.Fs.read(first_segment(dir))?
+            let id = segment_log.codec.LogId.new(segment_log.codec.decode_header(file[0..segment_log.codec.HEADER_LEN])?.log_id)
+            // By hash, the last key is on the second page and the first on the first.
+            let keys: Vec<u64> = Vec.from_fn(300) { i => i }
+            keys.sort_by_key { n => id.key_hash(std.bytes.of_str("key-$n")) }
+            let filter_at = segment_log.codec.HEADER_LEN + segment_log.codec.frame_len(file[segment_log.codec.HEADER_LEN..])?
+            let page = filter_at + segment_log.codec.frame_len(file[filter_at..])? + segment_log.codec.ENVELOPE_LEN + segment_log.codec.BODY_HEADER_LEN + segment_log.codec.PAGE_SIZE
+            overwrite(first_segment(dir), page + 1, [file[page + 1] ^ 1])?
+            assert matched(send(log, [numbered(keys[0])])?, [position(keys[0], 0)])
+            assert log.poison_cause() is .None
+            assert send(log, [numbered(keys[299])])? == Result.Err(.Indeterminate)
+            assert log.poison_cause() == Option.Some(PoisonCause.Corrupt { segment: 0, position: page })
+        }
+    }
+}

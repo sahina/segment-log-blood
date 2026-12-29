@@ -1,0 +1,269 @@
+/// One fault at any call of an open (rust: acceptance/open_faults.rs). A call that fails, fails the open:
+/// it makes no other call, and a later open finds everything. A read that gives one wrong byte is found out,
+/// or costs nothing, or costs what a crash could have cost: the last group that nothing after it proves,
+/// the seal in the bytes of its closing run, or the id of a log that holds no record.
+namespace segment_log
+
+priv struct Start {
+    name: str
+    files: Vec<segment_log.testing.File>
+    /// What an open says, and what it says when the wrong byte costs something.
+    want: str
+    loses: str
+    /// The bytes of the newest segment that nothing proves.
+    from: u64
+    until: u64
+}
+
+priv fn start_of(name: str, files: Vec<segment_log.testing.File>, want: str, loses: str, from: u64, until: u64) -> Start {
+    Start { name: name.clone(), files: files.clone(), want: want.clone(), loses: loses.clone(), from, until }
+}
+
+priv fn starts() -> Vec<Start> {
+    let one = segment_log.testing.draft(0, 1)
+    one.group(1, 2, false)
+    let one_len = one.file.len()
+    let two = two_groups(1, false)
+    let two_len = two.file.len()
+    let closed = two_groups(1, false)
+    closed.close(1)
+    let sealed = two_groups(1, false)
+    let _ = sealed.seal(1)
+    let first = rolled(1, false)
+    let next = segment_log.testing.draft(2, 1)
+    next.group(1, 1, false)
+    let next_len = next.file.len()
+    let shut = segment_log.testing.draft(2, 1)
+    shut.group(1, 1, false)
+    shut.close(1)
+    let older = segment_log.testing.draft_of(7, OLDER, 0, 1)
+    older.group(1, 2, false)
+    let first_keyed = rolled(1, true)
+    let pending_keyed = segment_log.testing.draft(0, 1)
+    pending_keyed.group(1, 2, true)
+    [
+        start_of("no segment", [], "open 0 at 1", "", 0, 0)
+        start_of("a header", [header_only(0, 1)], "open 0 at 2", "open 0 at 1", 0, 64)
+        start_of("one group", [one.whole()], "open 2 at 2", "open 0 at 2", 64, one_len)
+        start_of("two groups", [two.whole()], "open 3 at 2", "open 2 at 2", one_len, two_len)
+        start_of("a close frame", [closed.whole()], "open 3 at 2", "", 0, 0)
+        start_of("a torn tail", [followed(two, Vec.filled(9, 0xffu8))], "open 3 at 2", "open 2 at 2", one_len, two_len)
+        start_of("a torn successor", [first.whole(), segment_log.testing.File { base: 2, bytes: Vec.filled(40, 0u8) }], "open 2 at 2", "", 0, 0)
+        start_of("an empty successor", [first.whole(), header_only(2, 1)], "open 2 at 2", "", 0, 0)
+        start_of("a successor", [first.whole(), next.whole()], "open 3 at 2", "open 2 at 2", 64, next_len)
+        start_of("a closed successor", [first.whole(), shut.whole()], "open 3 at 2", "", 0, 0)
+        start_of("no closing run", [one.whole(), next.whole()], "open 3 at 2", "open 2 at 2", 64, next_len)
+        start_of("no successor", [first.whole()], "open 2 at 2", "", 0, 0)
+        start_of("a seal", [sealed.whole()], "sealed 3", "open 3 at 2", two_len, sealed.file.len())
+        start_of("the older format", [older.whole()], "open 2 at 2", "open 0 at 2", 64, older.file.len())
+        start_of("keys and a successor", [first_keyed.whole(), next.whole()], "open 3 at 2", "open 2 at 2", 64, next_len)
+        start_of("keys and no closing run", [pending_keyed.whole(), next.whole()], "open 3 at 2", "open 2 at 2", 64, next_len)
+    ]
+}
+
+/// The calls that an open of the installed log made, after a fault or without one, and its answer.
+priv struct Attempt {
+    word: str
+    calls: Vec<segment_log.testing.FileCall>
+}
+
+priv fn attempt(fail_at: u64, fault: segment_log.testing.Fault) -> Attempt needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } {
+    let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe { calls: [], fail_at, fault, open: [] })
+    defer std.sync.Shared.release_mutex(move probe)
+    // The reads of the records come after the open, so they are not its calls.
+    let opened = provide { segment_log.testing.ProbedFs(probe.share()) } { try segment_log.engine.prepare("/log", Options {}, segment_log.engine.Limits { log_filter: .Off }, false) }
+    let word = word_of(move opened, true)
+    let calls = std.sync.Shared.with_mutex(probe) { mut p => std.mem.replace(mut p.calls, []) }
+    Attempt { word, calls }
+}
+
+priv fn start_from(l: Start) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    segment_log.testing.install("/log", l.files)?
+}
+
+/// Checks what any open that succeeded must leave: no byte past a header was replaced by another, and
+/// each segment with a successor ends in the closing run of its groups.
+priv fn left_sound(l: Start) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let after = segment_log.testing.files_in("/log")?
+    for f in after {
+        for old in l.files {
+            if old.base != f.base { continue }
+            for i in segment_log.codec.HEADER_LEN..std.num.min(old.bytes.len(), f.bytes.len()) {
+                if old.bytes[i] != f.bytes[i] { return "byte $i of segment ${f.base} is another one" }
+            }
+        }
+    }
+    let found = segment_log.testing.survey("/log")?
+    if found.wrong is .Some(why) { return why }
+    if found.pending || found.torn_header { return "a segment is not whole" }
+    ""
+}
+
+/// The answer without the epoch.
+priv fn records_of(word: str) -> str { word.split(" at ")[0].clone() }
+
+/// One open with `fault` at call `n`, and what follows it. Returns whether it cost something.
+priv fn fault_at(l: Start, call: segment_log.testing.FileCall, n: u64, first_read: bool, fault: segment_log.testing.Fault, seed: u64) -> bool needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random, std.sim.Disk } fails { std.sys.IoError } {
+    start_from(l)?
+    let got = attempt(n, fault)
+    let name = "${l.name}, call $n (${call.op} ${call.path} ${call.at}+${call.len}), ${match fault { .Error => "error", .Short => "short", .Flip(i) => "byte $i" }}: ${got.word}"
+    let flips = fault is .Flip(_)
+    let costs = false
+    if got.word.starts_with("open ") || got.word.starts_with("sealed ") {
+        std.r#test.assert_msg(flips, "$name: the open went on after a failure")
+        if records_of(got.word) != records_of(l.want) || got.word == "open 0 at 1" {
+            // The bytes that a scan reads, or a header that looks torn.
+            let place = call.at + (if fault is .Flip(i) { i } else { 0 })
+            let newest = l.files[l.files.len() - 1].base
+            let there = call.op == "read" && call.path == segment_log.engine.segment_path("/log", newest) && place >= l.from && place < l.until
+            std.r#test.assert_msg(got.word == l.loses && there && (l.from > 0 || first_read), "$name: lost something")
+            costs = true
+        }
+        let left = left_sound(l)?
+        std.r#test.assert_msg(left == "", "$name: $left")
+    } else {
+        let right = match fault {
+            .Flip(_) => got.word.starts_with("Corrupt ") || got.word.starts_with("Gap "),
+            .Short => got.word == "Io eof" || got.word == "Io 5" || (got.word.starts_with("Corrupt ") && got.word.ends_with(":0") && call.at == 0),
+            .Error => got.word == "Io 5",
+        }
+        std.r#test.assert_msg(right, "$name: another error")
+        // Nothing is changed after the failure, and nothing is even read after a call that failed.
+        for i in n..got.calls.len() { std.r#test.assert_msg(flips && !got.calls[i].changes, "$name: went on with ${got.calls[i].op}") }
+        let earlier = false
+        for i in 0..n - 1 { if got.calls[i].changes && got.calls[i].op != "make" { earlier = true } }
+        if !earlier && !call.changes {
+            std.r#test.assert_msg(segment_log.testing.difference(segment_log.testing.files_in("/log")?, l.files) == "", "$name: changed a file")
+        }
+        // The lock is free, and the next process finds the memory as this one left it.
+        let next = attempt(0, .Error)
+        std.r#test.assert_msg(records_of(next.word) == records_of(l.want), "$name: the next open says ${next.word}")
+        let left = left_sound(l)?
+        std.r#test.assert_msg(left == "", "$name, the next open: $left")
+    }
+    let shown = if costs { l.loses.clone() } else { l.want.clone() }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let last = attempt(0, .Error)
+    std.r#test.assert_msg(records_of(last.word) == records_of(shown), "$name: after a power cut ${last.word}")
+    if !flips {
+        // Again, with the power cut right after the failure.
+        start_from(l)?
+        let _ = attempt(n, fault)
+        let _ = std.sim.Disk.run(.CutCrash { seed })?
+        let last = attempt(0, .Error)
+        std.r#test.assert_msg(records_of(last.word) == records_of(l.want), "$name: after a power cut at the failure ${last.word}")
+    }
+    costs
+}
+
+/// Every call and every fault of the layouts `from..until`.
+priv fn fault_sweep(from: u64, until: u64, seed: u64) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random, std.sim.Disk } fails { std.sys.IoError } {
+    let all = starts()
+    for k in from..until {
+        let l: view Start = all[k]
+        start_from(l)?
+        let whole = attempt(0, .Error)
+        std.r#test.assert_msg(whole.word == l.want, "${l.name}: ${whole.word}")
+        let cost = false
+        let reads: u64 = 0
+        for i in 0..whole.calls.len() {
+            let call: view segment_log.testing.FileCall = whole.calls[i]
+            if call.op == "read" { reads += 1 }
+            let _ = fault_at(l, call, i + 1, false, .Error, seed)?
+            if call.op == "write" || (call.op == "read" && call.len > 0) { let _ = fault_at(l, call, i + 1, false, .Short, seed)? }
+            if call.op == "read" {
+                // The padding of a key filter is long and all alike.
+                let each: u64 = if call.len > 1000 { 61 } else { 1 }
+                for b in 0..call.len / each {
+                    if fault_at(l, call, i + 1, reads == 1, .Flip(b * each), seed)? { cost = true }
+                }
+            }
+        }
+        // The sweep reached the bytes that nothing proves.
+        std.r#test.assert_msg(cost == (l.until > 0), "${l.name}: cost $cost")
+    }
+}
+
+// OPEN-FAULTS.1, OPEN-FAULTS.2, OPEN-FAULTS.4, OPEN-FAULTS.5, OPEN-DIR.crash
+@timeout(ms: 120_000)
+test "a fault at any call of an open fails it, or costs only what a crash could, starts 1 to 4" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { fault_sweep(0, 4, 1)? }
+}
+
+@timeout(ms: 120_000)
+test "a fault at any call of an open fails it, or costs only what a crash could, starts 5 to 8" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { fault_sweep(4, 8, 2)? }
+}
+
+@timeout(ms: 120_000)
+test "a fault at any call of an open fails it, or costs only what a crash could, starts 9 to 12" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { fault_sweep(8, 12, 3)? }
+}
+
+@timeout(ms: 120_000)
+test "a fault at any call of an open fails it, or costs only what a crash could, starts 13 to 16" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { fault_sweep(12, 16, 4)? }
+}
+
+/// `LogReader.open` with a fault at one call, and its answer.
+priv fn reader_attempt(fail_at: u64, fault: segment_log.testing.Fault) -> Attempt needs { std.sys.Fs, std.sys.Random } {
+    let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe { calls: [], fail_at, fault, open: [] })
+    defer std.sync.Shared.release_mutex(move probe)
+    let word = provide { segment_log.testing.ProbedFs(probe.share()) } {
+        match move try LogReader.open("/log") {
+            .Err(e) => error_word(e),
+            .Ok(reader) => {
+                let mark = reader.watermark()
+                reader.close()
+                "sealed $mark"
+            },
+        }
+    }
+    Attempt { word, calls: std.sync.Shared.with_mutex(probe) { mut p => std.mem.replace(mut p.calls, []) } }
+}
+
+// OPEN-FAULTS.3, READER.ro
+@timeout(ms: 120_000)
+test "a fault at any call of a reader's open never gives a shorter log, and changes no file" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let all = starts()
+        // A sealed log of three segments, with keys.
+        let a = rolled(1, true)
+        let b = segment_log.testing.draft(2, 1)
+        b.group(1, 1, true)
+        let _ = b.roll(1)
+        let c = segment_log.testing.draft(3, 2)
+        c.group(2, 2, false)
+        c.close(2)
+        let _ = c.seal(3)
+        all.push(start_of("a sealed log of three segments", [a.whole(), b.whole(), c.whole()], "sealed 5", "", 0, 0))
+        for l in all {
+            start_from(l)?
+            let whole = reader_attempt(0, .Error)
+            let sealed = l.want.starts_with("sealed")
+            std.r#test.assert_msg(whole.word == (if sealed { l.want.clone() } else { "NotSealed" }), "${l.name}: ${whole.word}")
+            for i in 0..whole.calls.len() {
+                let call: view segment_log.testing.FileCall = whole.calls[i]
+                // It takes no lock, and changes nothing.
+                std.r#test.assert_msg(!call.changes && call.op != "lock", "${l.name}: ${call.op}")
+                let faults: Vec<segment_log.testing.Fault> = [.Error]
+                if call.op == "read" && call.len > 0 {
+                    faults.push(.Short)
+                    for b in 0..call.len { faults.push(.Flip(b)) }
+                }
+                for f in faults {
+                    let word = reader_attempt(i + 1, f).word
+                    let right = match f {
+                        .Error => word == "Io 5",
+                        .Short => word == "Io eof" || (word.starts_with("Corrupt ") && word.ends_with(":0") && call.at == 0) || (!sealed && word == "NotSealed"),
+                        .Flip(_) => word == "NotSealed" || word.starts_with("Corrupt ") || word.starts_with("Gap ") || word == whole.word,
+                    }
+                    std.r#test.assert_msg(right, "${l.name}, call ${i + 1} (${call.op} ${call.path} ${call.at}+${call.len}): $word")
+                }
+            }
+            assert segment_log.testing.difference(segment_log.testing.files_in("/log")?, l.files) == ""
+        }
+    }
+}

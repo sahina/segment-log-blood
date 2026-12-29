@@ -1,0 +1,263 @@
+/// The log key filter: one blocked Bloom filter in memory over the keys of the oldest sealed segments,
+/// in front of their own filters (rust: engine/keys/log_filter.rs). A new key is absent from every
+/// segment, so without this its lookup probes every segment's filter. It is a cache. It never reaches a
+/// file, and losing it costs speed, never an answer.
+namespace segment_log.engine
+
+/// 8 bits for each key when the filter is full.
+priv const LOG_KEYS_PER_BLOCK: u64 = 64
+priv const BLOCK_WORDS: u64 = 8
+/// Pages that one read of the builder takes, so that a stop waits for at most one read.
+priv const CHUNK_PAGES: u64 = 64
+
+/// Where the build runs. Only tests ask for another place than `Background`.
+@derive(Copy, Eq)
+pub enum FilterBuild {
+    /// `run_builder`'s task or thread.
+    Background
+    /// The writer, at the end of each roll.
+    Inline
+    Off
+}
+
+pub struct LogFilter {
+    priv words: Vec<std.sync.Atomic<u64>>
+    /// How many sealed segments, from the oldest, have every key in the filter. The builder stores it
+    /// after the last bit of a segment, so a writer that loads it sees those bits.
+    priv covered: std.sync.Atomic<u64>
+}
+
+/// Room for twice `keys`, so that a new filter has 16 bits for each key it starts with.
+priv fn LogFilter.sized_for(keys: u64) -> LogFilter {
+    let blocks = std.num.max((2 * keys + LOG_KEYS_PER_BLOCK - 1) / LOG_KEYS_PER_BLOCK, 1)
+    // `Vec.zeroed_atomic_u64` does not run on the simulated machine.
+    let words: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(blocks * BLOCK_WORDS)
+    for _ in 0..blocks * BLOCK_WORDS { words.push(std.sync.Atomic.new(0u64)) }
+    LogFilter { words, covered: std.sync.Atomic.new(0u64) }
+}
+
+priv fn LogFilter.blocks(f: LogFilter) -> u64 { f.words.len() / BLOCK_WORDS }
+
+priv fn LogFilter.insert(f: LogFilter, hash: u64) {
+    let p = segment_log.codec.probes(hash, f.blocks())
+    for bit in p.bits {
+        let _ = f.words[p.block * BLOCK_WORDS + bit / 64].fetch_or(1u64 << (bit % 64), .Relaxed)
+    }
+}
+
+/// False when none of the covered segments holds a key with this hash.
+pub fn LogFilter.may_contain(f: LogFilter, hash: u64) -> bool {
+    let p = segment_log.codec.probes(hash, f.blocks())
+    for bit in p.bits {
+        if f.words[p.block * BLOCK_WORDS + bit / 64].load(.Relaxed) & (1u64 << (bit % 64)) == 0 { return false }
+    }
+    true
+}
+
+/// Load it before `may_contain`: only then does a "no" count for these segments.
+pub fn LogFilter.covered(f: LogFilter) -> u64 { f.covered.load(.Acquire) }
+
+/// What only the builder touches. It adds sealed segments to `building` in order, and offers the writer
+/// a filter once that filter covers at least what the one before it covers.
+priv linear struct Build {
+    /// Every sealed segment, oldest first.
+    segments: Vec<std.sync.Shared<SealedKeys>>
+    building: Option<std.sync.Shared<LogFilter>>
+    /// The keys in `building`.
+    inserted: u64
+    /// The writer has `building`.
+    offered: bool
+    /// What the last filter that the writer got covered when `building` replaced it.
+    replaced: u64
+    /// A read failed or a page is damaged. The filter stays as it is.
+    failed: bool
+    buffer: std.bytes.Bytes
+}
+
+/// How the writer and the builder talk.
+pub struct Builder {
+    /// Segments that sealed since the builder looked, with the maps that they no longer need.
+    priv rolled: std.sync.Mutex<Vec<Rolled>>
+    /// A permit for each segment, and one to end the builder.
+    priv wake: std.sync.Semaphore
+    priv stopped: std.sync.Atomic<bool>
+    /// The newest filter that the writer has not taken yet.
+    priv ready: std.sync.Mutex<Option<std.sync.Shared<LogFilter>>>
+    priv build: std.sync.Mutex<Option<Build>>
+    /// `covered` of the filter that the writer has or can take.
+    priv progress: std.sync.Atomic<u64>
+}
+
+priv linear struct Rolled {
+    segment: std.sync.Shared<SealedKeys>
+    /// Megabytes, which take time to give back, so the writer leaves that to the builder.
+    spent: Option<std.sync.Shared<KeyMap>>
+}
+
+priv fn Rolled.free(move r: Rolled) {
+    let Rolled { segment, spent } = move r
+    std.sync.Shared.release(move segment)
+    drop_map(move spent)
+}
+
+pub fn Builder.new() -> Builder {
+    let build = Build {
+        segments: Vec.new_linear<std.sync.Shared<SealedKeys>>()
+        building: .None
+        inserted: 0
+        offered: false
+        replaced: 0
+        failed: false
+        buffer: std.bytes.Bytes.new()
+    }
+    Builder {
+        rolled: std.sync.Mutex.new(Vec.new_linear<Rolled>())
+        wake: std.sync.Semaphore.new(0)
+        stopped: std.sync.Atomic.new(false)
+        ready: std.sync.Mutex.new(Option<std.sync.Shared<LogFilter>>.None)
+        build: std.sync.Mutex.new(Option.Some(move build))
+        progress: std.sync.Atomic.new(0u64)
+    }
+}
+
+pub fn Builder.free(move b: Builder) {
+    let Builder { rolled, wake: _, stopped: _, ready, build, progress: _ } = move b
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move rolled)) { move r: Rolled => Rolled.free(move r) }
+    drop_filter(std.sync.Mutex.into_inner(move ready))
+    match std.sync.Mutex.into_inner(move build) { .Some(one) => Build.free(move one), .None => {} }
+}
+
+priv fn Build.free(move b: Build) {
+    let Build { segments, building, inserted: _, offered: _, replaced: _, failed: _, buffer: _ } = move b
+    std.Vec.drain_with(move segments) { move s: std.sync.Shared<SealedKeys> => std.sync.Shared.release(move s) }
+    drop_filter(move building)
+}
+
+pub fn drop_filter(move f: Option<std.sync.Shared<LogFilter>>) {
+    match move f { .Some(one) => std.sync.Shared.release(move one), .None => {} }
+}
+
+pub fn drop_map(move m: Option<std.sync.Shared<KeyMap>>) {
+    match move m { .Some(one) => std.sync.Shared.release(move one), .None => {} }
+}
+
+/// Ends the builder, after the read that it is in, if any. The filter that the writer has stays good.
+pub fn Builder.quit(b: Builder) {
+    b.stopped.store(true, .Release)
+    b.wake.release(1)
+}
+
+/// How many sealed segments the writer's filter covers, or will once the writer starts a group.
+pub fn Builder.covered(b: Builder) -> u64 { b.progress.load(.Acquire) }
+
+/// The newest filter since the last call. Any filter gives the same answers, so the writer takes it
+/// whenever it is between lookups.
+pub fn Builder.take_ready(b: Builder) -> Option<std.sync.Shared<LogFilter>> {
+    b.ready.with { mut r => std.mem.replace(mut r, Option.None) }
+}
+
+/// Tells the builder of the next sealed segment. The writer calls it for each, in order.
+pub fn add_segment(core: Core, move segment: std.sync.Shared<SealedKeys>, move spent: Option<std.sync.Shared<KeyMap>>) needs { std.sys.Fs } {
+    if core.limits.log_filter is .Off || core.builder.stopped.load(.Acquire) {
+        std.sync.Shared.release(move segment)
+        drop_map(move spent)
+        return
+    }
+    let item = Option.Some(Rolled { segment: move segment, spent: move spent })
+    core.builder.rolled.with { mut all =>
+        match move std.mem.replace(mut item, Option.None) { .Some(r) => all.push_linear(move r), .None => {} }
+    }
+    match move item { .Some(r) => Rolled.free(move r), .None => {} }
+    if core.limits.log_filter is .Inline { catch_up(core) } else { core.builder.wake.release(1) }
+}
+
+/// Runs until the writer calls `quit`. Both drivers call it once, beside `run`. The log is right without
+/// it, so nobody waits for it to start.
+pub fn run_builder(core: Core) needs { std.sys.Fs } {
+    if !(core.limits.log_filter is .Background) { return }
+    while !core.builder.stopped.load(.Acquire) {
+        core.builder.wake.acquire(1)
+        catch_up(core)
+    }
+}
+
+/// Adds every segment that the filter does not cover yet.
+priv fn catch_up(core: Core) needs { std.sys.Fs } {
+    let taken = core.builder.build.with { mut b => std.mem.replace(mut b, Option.None) }
+    let .Some(b) = taken else { return }
+    let rolled = core.builder.rolled.with { mut all => std.mem.replace(mut all, Vec.new_linear<Rolled>()) }
+    std.Vec.drain_with(move rolled) { move r: Rolled =>
+        let Rolled { segment, spent } = move r
+        b.segments.push_linear(move segment)
+        drop_map(move spent)
+    }
+    while !b.failed && !core.builder.stopped.load(.Acquire) {
+        if !add_next(core, mut b) { break }
+    }
+    let slot = Option.Some(move b)
+    core.builder.build.with { mut kept => std.mem.swap(mut kept, mut slot) }
+    // Nobody else fills it.
+    match move slot { .Some(other) => Build.free(move other), .None => {} }
+}
+
+/// One step of the build. Returns whether there may be another.
+priv fn add_next(core: Core, mut b: Build) -> bool needs { std.sys.Fs } {
+    let covered: u64 = if b.building is .Some(f) { std.sync.Shared.with(f) { one => one.covered() } } else { 0 }
+    offer(core, mut b, covered)
+    if covered == b.segments.len_linear() { return false }
+    let count = std.sync.Shared.with(b.segments.view_linear()[covered]) { s => s.count() }
+    let room: u64 = if b.building is .Some(f) { std.sync.Shared.with(f) { one => one.blocks() * LOG_KEYS_PER_BLOCK } } else { 0 }
+    if b.building is .None || b.inserted + count > room {
+        // The writer keeps the old filter until the new one covers as much.
+        let keys: u64 = 0
+        for i in 0..b.segments.len_linear() { keys += std.sync.Shared.with(b.segments.view_linear()[i]) { s => s.count() } }
+        if b.offered { b.replaced = covered }
+        drop_filter(std.mem.replace(mut b.building, Option.Some(std.sync.Shared.new(LogFilter.sized_for(keys)))))
+        b.inserted = 0
+        b.offered = false
+        return true
+    }
+    if !add_keys(core, mut b, covered) {
+        b.failed = true
+        return false
+    }
+    b.inserted += count
+    if b.building is .Some(f) { std.sync.Shared.with(f) { one => one.covered.store(covered + 1, .Release) } }
+    if b.offered { core.builder.progress.store(covered + 1, .Release) }
+    true
+}
+
+priv fn offer(core: Core, mut b: Build, covered: u64) {
+    if b.offered || covered < b.replaced { return }
+    let mine: Option<std.sync.Shared<LogFilter>> = if b.building is .Some(f) { .Some(f.share()) } else { .None }
+    if mine is .None { drop_filter(move mine); return }
+    core.builder.ready.with { mut r => std.mem.swap(mut r, mut mine) }
+    // One that the writer never took.
+    drop_filter(move mine)
+    b.offered = true
+    core.builder.progress.store(covered, .Release)
+}
+
+/// Adds the keys of segment `number` to `building`. False when it could not, or was told to stop. Each
+/// key index page has a CRC of its own, so a run of them is checked page by page.
+priv fn add_keys(core: Core, mut b: Build, number: u64) -> bool needs { std.sys.Fs } {
+    let (base, pages_at, count) = std.sync.Shared.with(b.segments.view_linear()[number]) { s => (s.base(), s.pages_at(), s.count()) }
+    let pages = segment_log.codec.page_count(count)
+    let first: u64 = 0
+    while first < pages {
+        if core.builder.stopped.load(.Acquire) { return false }
+        let n = std.num.min(CHUNK_PAGES, pages - first)
+        let read = try read_closed(core.source, base, pages_at + segment_log.codec.PAGE_SIZE * first, segment_log.codec.PAGE_SIZE * n, .LogFilter, mut b.buffer)
+        if read.is_err() { return false }
+        for i in 0..n {
+            let fence = std.sync.Shared.with(b.segments.view_linear()[number]) { s => s.fence(first + i) }
+            let bytes = b.buffer.view_range(segment_log.codec.PAGE_SIZE * i, segment_log.codec.PAGE_SIZE * (i + 1))
+            let .Ok(page) = try segment_log.codec.decode_page(core.source.log, base, bytes, first + i, count, fence) else { return false }
+            if b.building is .Some(f) {
+                std.sync.Shared.with(f) { one => for e in 0..page.len() { one.insert(page.entry(e).hash) } }
+            }
+        }
+        first += n
+    }
+    true
+}

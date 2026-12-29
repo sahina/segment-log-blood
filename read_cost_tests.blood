@@ -1,0 +1,266 @@
+/// How many file reads a read takes, what it keeps between calls, and what damage it then sees (rust:
+/// acceptance/summary_open.rs, seal/reader.rs, read_within.rs).
+namespace segment_log
+
+/// The 8-record groups of a sealed log with two segments, and where the first one's group starts.
+priv fn two_long_groups() -> (Vec<segment_log.testing.File>, u64) {
+    let first = segment_log.testing.draft(0, 1)
+    first.group(1, 8, false)
+    let start = first.groups[0]
+    let _ = first.roll(1)
+    let second = segment_log.testing.draft(8, 1)
+    second.group(1, 8, false)
+    let _ = second.seal(1)
+    ([first.whole(), second.whole()], start)
+}
+
+/// Writes `bytes` over the segment file from `at` on, under whoever has it open.
+priv fn spoil(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    let written = try std.sys.Fs.write_at(fd, at, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let _ = written?
+}
+
+/// The offsets that a read gave, as words, or its error.
+priv fn read_word(got: Result<Vec<Record>, ReadError>) -> str {
+    match got {
+        .Ok(records) => {
+            let word = ""
+            for r in records { word = "$word ${r.offset}" }
+            word
+        },
+        .Err(.Corrupt { segment, position }) => "Corrupt $segment:$position",
+        .Err(.Io(_)) => "Io",
+        .Err(.Closed) => "Closed",
+    }
+}
+
+priv fn peek(mut reader: LogReader, from: u64, max: u64) -> str needs { std.sys.Fs } { read_word(try reader.read(from, max)) }
+
+// READ-PAGING, READ-HELD
+test "paging through a group reads its frame once, and it hides later damage until another replaces it" {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let (files, start) = two_long_groups()
+            segment_log.testing.install("/log", files)?
+            let reader = LogReader.open("/log")?
+            let first = peek(mut reader, 0, 3)
+            segment_log.testing.forget(gate)
+            let paged = "${peek(mut reader, 3, 3)}${peek(mut reader, 6, 2)}"
+            let paging_reads = segment_log.testing.calls_of(gate, "read", "")
+
+            let spoiled = try spoil(segment_log.testing.SEGMENT, start + 20, b"!!!!")
+            let held = peek(mut reader, 0, 3)
+            let other = peek(mut reader, 8, 1)
+            let seen = peek(mut reader, 0, 1)
+            reader.close()
+            spoiled?
+            assert first == " 0 1 2" && paged == " 3 4 5 6 7" && paging_reads == 0
+            assert held == " 0 1 2" && other == " 8" && seen == "Corrupt 0:$start"
+        }
+    }
+}
+
+// READ-PAGING in the newest segment, READ-HELD.roll
+test "a held frame of the newest segment serves reads without the file, also after the segment rolls" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", Options { roll_bytes: 200, linger: std.time.Duration { ns: 0 } }) { log =>
+                let records: Vec<NewRecord> = []
+                for i in 0..8u64 { records.push(plain("s$i", "0123456789012345678901234567890123456789")) }
+                assert send(log, move records)? is .Ok(_)
+                assert read_word(try log.read(0, 3)) == " 0 1 2"
+                segment_log.testing.forget(gate)
+                assert read_word(try log.read(3, 3)) == " 3 4 5" && read_word(try log.read(6, 3)) == " 6 7"
+                assert segment_log.testing.calls_of(gate, "read", "") == 0
+                assert send(log, [plain("t", "x")])? is .Ok(_)
+                assert segment_log.engine.segment_bases("/log")?.len() == 2
+                std.sys.Clock.sleep(std.time.millis(5))
+                segment_log.testing.forget(gate)
+                assert read_word(try log.read(0, 3)) == " 0 1 2"
+                assert segment_log.testing.calls_of(gate, "read", "") == 0
+            }?
+        }
+    }
+}
+
+// READ-NEWEST
+test "small adjacent groups of the newest segment take one read, across a close frame" {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log => let _ = send(log, [plain("a", "0")])? }?
+            SegmentLog.scoped("/log", NOW) { log =>
+                let _ = send(log, [plain("b", "1")])?
+                let _ = send(log, [plain("c", "2")])?
+                segment_log.testing.forget(gate)
+                assert read_word(try log.read(0, 10)) == " 0 1 2"
+                assert segment_log.testing.calls_of(gate, "read", "") == 1
+
+                // A group longer than the window, of which the file then loses the end.
+                let long: Vec<u8> = Vec.filled(100_000, 'x')
+                let _ = send(log, [NewRecord { stream: b"d", expected: .Empty, payload: move long }])?
+                let size = std.sys.Fs.read(segment_log.testing.SEGMENT)?.len()
+                let fd: std.os.Fd = std.sys.Fs.open(segment_log.testing.SEGMENT, .ReadWrite)?
+                let cut = try std.sys.Fs.truncate(fd, size - 3)
+                std.sys.Fs.close_quiet(move fd)
+                cut?
+                assert read_word(try log.read(3, 1)).starts_with("Corrupt 0:")
+                assert read_word(try log.read(0, 3)) == " 0 1 2"
+            }?
+        }
+    }
+}
+
+// READ-BOUNDED.bytesdamage
+test "damage just after the records that fit fails the read, unless a limit is already met" {
+    provide { segment_log.testing.Machine } {
+        let d = segment_log.testing.draft(0, 1)
+        d.group(1, 2, false)
+        d.group(1, 2, false)
+        let at = d.groups[1]
+        let _ = d.seal(1)
+        segment_log.testing.install("/log", [d.whole()])?
+        let reader = LogReader.open("/log")?
+        let spoiled = try spoil(segment_log.testing.SEGMENT, at + 44, b"!!!!")
+        // Each record is a one byte stream and a two byte payload.
+        let by_count = try reader.read_within(0, 2, std.u64.MAX)
+        let by_bytes = try reader.read_within(0, 10, 6)
+        let one = try reader.read_within(0, 10, 3)
+        let more_count = try reader.read_within(0, 3, std.u64.MAX)
+        let more_bytes = try reader.read_within(0, 10, 7)
+        reader.close()
+        spoiled?
+        assert read_word(by_count) == " 0 1"
+        assert read_word(by_bytes) == " 0 1"
+        assert read_word(one) == " 0"
+        assert read_word(more_count) == "Corrupt 0:$at"
+        assert read_word(more_bytes) == "Corrupt 0:$at"
+
+        // The same in the newest segment of an open log, damaged under it.
+        let _ = std.sim.Disk.run(.Reset)?
+        SegmentLog.scoped("/live", NOW) { log =>
+            let _ = send(log, [plain("s", "p0"), plain("t", "p1")])?
+            let path = "/live/00000000000000000000.seg"
+            let second = std.sys.Fs.read(path)?.len()
+            let _ = send(log, [plain("u", "p2")])?
+            spoil(path, second + 44, b"!!!!")?
+            let got = [
+                read_word(try log.read_within(0, 2, std.u64.MAX)),
+                read_word(try log.read_within(0, 10, 6)),
+                read_word(try log.read_within(0, 3, std.u64.MAX)),
+                read_word(try log.read_within(0, 10, 7)),
+            ]
+            assert "${got[0]},${got[1]},${got[2]},${got[3]}" == " 0 1, 0 1,Corrupt 0:$second,Corrupt 0:$second"
+        }?
+    }
+}
+
+priv fn reads_made(probe: std.sync.Shared<std.sync.Mutex<segment_log.testing.Probe>>) -> u64 {
+    std.sync.Shared.with_mutex(probe) { mut p =>
+        let n: u64 = 0
+        for c in p.calls { if c.op == "read" { n += 1 } }
+        n
+    }
+}
+
+priv fn fail_next_read(probe: std.sync.Shared<std.sync.Mutex<segment_log.testing.Probe>>) {
+    std.sync.Shared.with_mutex(probe) { mut p => p.fail_at = p.calls.len() + 1 }
+}
+
+// READ-WALK.fail, READ-WALK.damage, READ-MAXLEN
+test "a failed or bad walk fails that read only, and damage seen later does not walk again" {
+    provide { segment_log.testing.Machine } {
+        let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+        defer std.sync.Shared.release_mutex(move probe)
+        provide { segment_log.testing.ProbedFs(probe.share()) } {
+            let first = segment_log.testing.draft(0, 1)
+            first.group(1, 1, false)
+            first.group(1, 1, false)
+            let _ = first.roll(1)
+            let second = segment_log.testing.draft(2, 1)
+            second.group(1, 1, false)
+            let _ = second.seal(1)
+            let starts = first.groups.clone()
+            segment_log.testing.install("/log", [first.whole(), second.whole()])?
+
+            // The first read of the first segment fails in its walk.
+            let reader = LogReader.open("/log")?
+            fail_next_read(probe)
+            let failed = peek(mut reader, 0, 10)
+            let again = peek(mut reader, 0, 10)
+            reader.close()
+            assert failed == "Io" && again == " 0 1 2"
+
+            // A frame length at the top of its range, where a walk meets it.
+            let path = segment_log.testing.SEGMENT
+            let good = std.sys.Fs.read(path)?
+            spoil(path, starts[1], [0xff, 0xff, 0xff, 0xff])?
+            let bad = LogReader.open("/log")?
+            let walked = peek(mut bad, 0, 10)
+            let later = peek(mut bad, 2, 10)
+            bad.close()
+            assert walked == "Corrupt 0:${starts[1]}" && later == " 2"
+
+            // Damage after the walk: its group fails, the walk is not run again, the other reads.
+            spoil(path, starts[1], good[starts[1]..starts[1] + 4])?
+            let kept = LogReader.open("/log")?
+            let before = peek(mut kept, 0, 10)
+            let spoiled = try spoil(path, starts[1] + 30, b"!!!!")
+            let _ = peek(mut kept, 2, 1)
+            let before_it = reads_made(probe)
+            let damaged = peek(mut kept, 1, 1)
+            let reads = reads_made(probe) - before_it
+            let other = peek(mut kept, 0, 1)
+            kept.close()
+            spoiled?
+            assert before == " 0 1 2" && damaged == "Corrupt 0:${starts[1]}" && other == " 0"
+            assert reads == 1
+        }
+    }
+}
+
+// READ-BOUNDED.cost
+test "a kept table costs one read for a frame, two past the window, and a dropped one is rebuilt" {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            // Two rolled segments and a sealed one. Each has a small group and one past the window.
+            let files: Vec<segment_log.testing.File> = []
+            let next: u64 = 0
+            for s in 0..3u64 {
+                let d = segment_log.testing.draft(next, 1)
+                d.group(1, 1, false)
+                let long: Vec<u8> = Vec.filled(500, 'x')
+                d.group_of(1, 0, [move long], false)
+                d.group(1, 1, false)
+                if s < 2 { let _ = d.roll(1) } else { let _ = d.seal(1) }
+                next = d.next
+                files.push(d.whole())
+            }
+            segment_log.testing.install("/log", files)?
+            for budget in [0u64, 1_000_000] {
+                let reader = open_limited("/log", segment_log.engine.ReadLimits { window: 100, table_budget: budget })?
+                let costs: Vec<u64> = []
+                // Segment 0 small, 0 long, 0 small, 1 small, 0 small.
+                for from in [0u64, 1, 0, 3, 0] {
+                    segment_log.testing.forget(gate)
+                    let got = peek(mut reader, from, 1)
+                    assert got == " $from"
+                    costs.push(segment_log.testing.calls_of(gate, "read", ".seg"))
+                }
+                reader.close()
+                // With no budget only the last table is kept, so segment 0 is walked again.
+                assert costs[1] >= 1 && costs[1] <= 2 && costs[2] <= 1
+                if budget == 0 { assert costs[4] > 1 } else { assert costs[4] == 1 }
+            }
+        }
+    }
+}

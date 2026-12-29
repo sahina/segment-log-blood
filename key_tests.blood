@@ -1,0 +1,368 @@
+/// Idempotency keys: what a retry, a changed record and a mix of old and new records get, wherever the
+/// original is: in the group being gathered, the active segment, a rolled one or a sealed one.
+namespace segment_log
+
+/// A record under a key of its own choice, which expects its stream to be empty.
+priv fn under(key: str, stream: str, payload: str) -> NewRecord {
+    NewRecord { stream: segment_log.testing.bytes(stream), expected: .Empty, key: .Some(segment_log.testing.bytes(key)), payload: segment_log.testing.bytes(payload) }
+}
+
+priv fn after(revision: u64, move r: NewRecord) -> NewRecord {
+    r.expected = .At(revision)
+    r
+}
+
+priv fn plain(stream: str, payload: str) -> NewRecord {
+    NewRecord { stream: segment_log.testing.bytes(stream), expected: .Empty, payload: segment_log.testing.bytes(payload) }
+}
+
+priv fn position(offset: u64, revision: u64) -> Position { Position { offset, revision } }
+
+/// Appends one submit and waits.
+priv fn send(log: SegmentLog, move records: Vec<NewRecord>) -> Result<Committed, CommitError> needs { std.sys.Clock } fails { AppendError } {
+    let pending = log.append(Submit { records: move records })?
+    try pending.wait()
+}
+
+priv fn appended(got: Result<Committed, CommitError>, positions: Vec<Position>) -> bool {
+    got == Result<Committed, CommitError>.Ok(Committed { records: positions.clone(), deduplicated: false })
+}
+
+priv fn matched(got: Result<Committed, CommitError>, positions: Vec<Position>) -> bool {
+    got == Result<Committed, CommitError>.Ok(Committed { records: positions.clone(), deduplicated: true })
+}
+
+/// The writes and flushes so far.
+priv fn disk_edges() -> u64 needs { std.sim.Disk } fails { std.sys.IoError } {
+    if std.sim.Disk.run(.CutState)? is .Cut { edges, .. } { edges } else { 0 }
+}
+
+/// Whether some key is in the log twice.
+priv fn repeats_a_key(found: segment_log.testing.Survey) -> bool {
+    let seen: std.Set<Vec<u8>> = std.Set.new()
+    for s in found.segments {
+        for g in s.groups {
+            for r in g {
+                if r.key is .Some(k) && !seen.insert(k.clone()) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The originals of the tests below: three submits, with keys k0 to k4 at offsets 0 to 4.
+priv fn append_originals(log: SegmentLog) needs { std.sys.Clock } fails { AppendError } {
+    assert appended(send(log, [under("k0", "a", "p0"), after(0, under("k1", "a", "p1"))])?, [position(0, 0), position(1, 1)])
+    assert appended(send(log, [under("k2", "b", "p2")])?, [position(2, 0)])
+    assert appended(send(log, [after(1, under("k3", "a", "p3")), under("k4", "c", "p4")])?, [position(3, 2), position(4, 0)])
+}
+
+/// What must hold for them, whichever segment each is in.
+priv fn check_originals(log: SegmentLog) needs { std.sys.Clock } fails { AppendError } {
+    // Unchanged, a part, another order, and records of several submits. No expectation holds any more.
+    assert matched(send(log, [under("k0", "a", "p0"), after(0, under("k1", "a", "p1"))])?, [position(0, 0), position(1, 1)])
+    assert matched(send(log, [after(77, under("k1", "a", "p1"))])?, [position(1, 1)])
+    assert matched(send(log, [under("k4", "c", "p4"), under("k2", "b", "p2"), under("k0", "a", "p0")])?, [position(4, 0), position(2, 0), position(0, 0)])
+    // Another payload, or another stream: a key belongs to the whole log.
+    assert send(log, [under("k0", "a", "p0x")])? == Result.Err(.KeyConflict { index: 0 })
+    assert send(log, [under("k0", "z", "p0")])? == Result.Err(.KeyConflict { index: 0 })
+    // The first conflict counts, before a new record, a wrong revision and a later conflict.
+    assert send(log, [after(9, under("new", "a", "x")), under("k0", "a", "p0"), under("k2", "b", "x"), under("k3", "a", "x")])? == Result.Err(.KeyConflict { index: 2 })
+    // Old and new records do not mix, in either order, with a key or without.
+    assert send(log, [under("k0", "a", "p0"), under("new", "z", "x")])? == Result.Err(.PartialRetry)
+    assert send(log, [after(9, under("new", "a", "x")), under("k0", "a", "p0")])? == Result.Err(.PartialRetry)
+    assert send(log, [under("k0", "a", "p0"), plain("z", "x")])? == Result.Err(.PartialRetry)
+    assert send(log, [plain("z", "x"), under("k0", "a", "p0")])? == Result.Err(.PartialRetry)
+    // Without an old key the usual revision checks count.
+    assert send(log, [under("new", "a", "x")])? == Result.Err(.WrongRevision { index: 0, actual: .Some(2) })
+    assert log.watermark() == 5 && log.stream_head(b"z") is .None
+}
+
+test "a retry gets its records' positions, a changed or mixed one is refused, and nothing is appended" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", Options {}) { log =>
+            append_originals(log)?
+            let before = disk_edges()?
+            check_originals(log)?
+            assert disk_edges()? == before
+            // None of the refused keys was taken.
+            assert appended(send(log, [under("new", "z", "x"), plain("z2", "y")])?, [position(5, 0), position(6, 0)])
+        }?
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && found.payloads == ["p0", "p1", "p2", "p3", "p4", "x", "y"]
+        assert found.segments[0].groups.len() == 4 && !repeats_a_key(found)
+    }
+}
+
+test "the same holds for keys in rolled segments, with and without the log's key filter" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        for log_filter in [segment_log.engine.FilterBuild.Background, .Inline, .Off] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, segment_log.engine.Limits { log_filter }, false)?
+            drive(move core) { log =>
+                append_originals(log)?
+                check_originals(log)?
+                // Two more rolls, so that every original's segment is sealed.
+                assert appended(send(log, [plain("y", "5")])?, [position(5, 0)])
+                assert appended(send(log, [plain("x", "6")])?, [position(6, 0)])
+                assert matched(send(log, [under("k0", "a", "p0"), under("k3", "a", "p3")])?, [position(0, 0), position(3, 2)])
+                assert send(log, [under("k2", "b", "x")])? == Result.Err(.KeyConflict { index: 0 })
+                if log_filter is .Inline { assert log.filtered_segments() >= 3 }
+                if log_filter is .Off { assert log.filtered_segments() == 0 }
+            }
+            let found = segment_log.testing.survey("/log")?
+            assert found.wrong is .None && found.payloads == ["p0", "p1", "p2", "p3", "p4", "5", "6"]
+            assert found.segments.len() == 5 && !repeats_a_key(found)
+        }
+    }
+}
+
+test "in one group, only what waits for the group's flush waits" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        SegmentLog.scoped("/log", Options {}) { log =>
+            assert appended(send(log, [under("old", "o", "0")])?, [position(0, 0)])
+            let inbox = Completions.new()
+            defer inbox.close()
+            let submits: Vec<Vec<NewRecord>> = [
+                // 0: the originals.
+                [under("k0", "a", "p0"), after(0, under("k1", "a", "p1"))]
+                // 1 to 3 match them, one also a durable record. Their expectations are stale.
+                [under("k0", "a", "p0"), under("k1", "a", "p1")]
+                [after(8, under("k1", "a", "p1"))]
+                [under("k1", "a", "p1"), under("old", "o", "0"), under("k0", "a", "p0")]
+                // 4 to 8 get their answer at once.
+                [under("old", "o", "0")]
+                [under("k0", "a", "x")]
+                [under("k0", "z", "p0")]
+                [under("k0", "a", "p0"), under("new", "z", "x")]
+                [plain("z", "x"), under("k1", "a", "p1")]
+                // 9: a second submit in the group, and 10 its retry.
+                [under("k2", "a2", "p2"), plain("u", "p3")]
+                [under("k2", "a2", "p2")]
+            ]
+            for i in 0..submits.len() { log.append_to(Submit { records: submits[i].clone() }, inbox, i)? }
+            let at_once: Vec<Completion> = []
+            while at_once.len() < 5 { let _ = inbox.wait(mut at_once)? }
+            // The group has still to be written.
+            assert log.watermark() == 1 && at_once.len() == 5
+            for d in at_once { assert d.token >= 4 && d.token <= 8 }
+            let late: Vec<Completion> = []
+            while inbox.wait(mut late)? > 0 {}
+            let results: Vec<Result<Committed, CommitError>> = Vec.filled(submits.len(), Result.Err(.Exhausted))
+            for d in at_once { results[d.token] = d.result.clone() }
+            for d in late { results[d.token] = d.result.clone() }
+            assert late.len() == 6
+            assert appended(results[0], [position(1, 0), position(2, 1)])
+            assert matched(results[1], [position(1, 0), position(2, 1)])
+            assert matched(results[2], [position(2, 1)])
+            assert matched(results[3], [position(2, 1), position(0, 0), position(1, 0)])
+            assert matched(results[4], [position(0, 0)])
+            assert results[5] == Result.Err(.KeyConflict { index: 0 }) && results[6] == Result.Err(.KeyConflict { index: 0 })
+            assert results[7] == Result.Err(.PartialRetry) && results[8] == Result.Err(.PartialRetry)
+            assert appended(results[9], [position(3, 0), position(4, 0)])
+            assert matched(results[10], [position(3, 0)])
+        }?
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && found.payloads == ["0", "p0", "p1", "p2", "p3"]
+        assert found.segments[0].groups.len() == 2
+    }
+}
+
+test "a retry after an unknown outcome gets what its surviving records say" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", Options {}) { log =>
+            // Only one record has a key, so its retry cannot say that the other is there.
+            assert appended(send(log, [under("k1", "a", "1"), plain("b", "2")])?, [position(0, 0), position(1, 0)])
+            assert send(log, [under("k1", "a", "1"), plain("b", "2")])? == Result.Err(.PartialRetry)
+            // The same answer when the other never was.
+            assert appended(send(log, [under("k2", "c", "3")])?, [position(2, 0)])
+            assert send(log, [under("k2", "c", "3"), plain("d", "4")])? == Result.Err(.PartialRetry)
+            assert log.stream_head(b"d") is .None
+            // No key: only the revisions guard, and with new ones the payload is there twice.
+            assert send(log, [plain("b", "2")])? == Result.Err(.WrongRevision { index: 0, actual: .Some(0) })
+            assert appended(send(log, [after(0, plain("b", "2"))])?, [position(3, 1)])
+            // A refusal is no record: the same submit gets it again.
+            for _ in 0..2 { assert send(log, [after(4, under("k5", "a", "5"))])? == Result.Err(.WrongRevision { index: 0, actual: .Some(0) }) }
+            assert appended(send(log, [after(0, under("k5", "a", "5"))])?, [position(4, 1)])
+        }?
+        assert segment_log.testing.survey("/log")?.payloads == ["1", "2", "3", "2", "5"]
+    }
+}
+
+/// Puts another payload of the same length into the one-record group at `at`, as a valid frame.
+priv fn rewrite_payload(path: str, at: u64, payload: str) needs { std.sys.Fs } fails { std.sys.IoError, segment_log.codec.Error } {
+    let file = std.sys.Fs.read(path)?
+    let log = segment_log.codec.LogId.new(segment_log.codec.decode_header(file[0..segment_log.codec.HEADER_LEN])?.log_id)
+    let frame = segment_log.codec.decode(log, file[at..at + segment_log.codec.frame_len(file[at..])?])?
+    let .Group(g) = frame.body else { assert false; return }
+    let from: u64 = 0
+    let e = segment_log.codec.next_entry(g.records, mut from)
+    let changed = std.bytes.Bytes.new()
+    segment_log.codec.encode_group(log, frame.epoch, g.base_offset, g.append_time, [segment_log.codec.Entry { stream: e.stream, key: e.key, payload: std.bytes.of_str(payload), revision: e.revision }], mut changed)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    let written = try std.sys.Fs.write_at(fd, at, changed.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    let _ = written?
+}
+
+test "a retry is compared with the bytes on disk" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for roll_bytes in [1u64, 1_000_000] {
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+                assert appended(send(log, [under("k", "s", "one")])?, [position(0, 0)])
+                for i in 0..3u64 { let _ = send(log, [plain("t$i", "")])? }
+                rewrite_payload(segment_log.testing.SEGMENT, segment_log.codec.HEADER_LEN, "two")?
+                assert send(log, [under("k", "s", "one")])? == Result.Err(.KeyConflict { index: 0 })
+                assert matched(send(log, [under("k", "s", "two")])?, [position(0, 0)])
+            }?
+        }
+    }
+}
+
+test "keys are checked before the last offset is, and a retry takes no offset" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let core = segment_log.engine.prepare("/log", Options {}, segment_log.engine.Limits {}, false)?
+        let last = std.u64.MAX - 1
+        core.published.with { mut p =>
+            p.watermark = last
+            p.newest = segment_log.engine.empty_segment(last, 1)
+        }
+        let slot = core.machine.with { mut m => std.mem.replace(mut m, Option.None) }
+        match move slot {
+            .Some(m) => {
+                m.active.base = last
+                let changed = Option.Some(move m)
+                core.machine.with { mut kept => std.mem.swap(mut kept, mut changed) }
+                assert changed is .None
+                match move changed { .Some(other) => segment_log.engine.Machine.close(move other), .None => {} }
+            },
+            .None => { assert false },
+        }
+        drive(move core) { log =>
+            let inbox = Completions.new()
+            defer inbox.close()
+            // The last offset, a retry of it in the same group, and one record too many.
+            log.append_to(Submit { records: [under("k", "s", "p")] }, inbox, 0)?
+            log.append_to(Submit { records: [under("k", "s", "p")] }, inbox, 1)?
+            log.append_to(Submit { records: [under("n", "t", "p")] }, inbox, 2)?
+            let done: Vec<Completion> = []
+            while inbox.wait(mut done)? > 0 {}
+            for d in done {
+                if d.token == 0 { assert appended(d.result, [position(last, 0)]) }
+                if d.token == 1 { assert matched(d.result, [position(last, 0)]) }
+                if d.token == 2 { assert d.result == Result.Err(.Exhausted) }
+            }
+            assert log.watermark() == std.u64.MAX && done.len() == 3
+            assert matched(send(log, [under("k", "s", "p")])?, [position(last, 0)])
+            assert send(log, [under("k", "s", "x")])? == Result.Err(.KeyConflict { index: 0 })
+            assert send(log, [under("n", "t", "p"), under("k", "s", "p")])? == Result.Err(.PartialRetry)
+            assert send(log, [under("n", "t", "p")])? == Result.Err(.Exhausted)
+        }
+    }
+}
+
+/// `drive` where the sealer starts only once `body` is over.
+@inline
+priv fn drive_without_sealer<R>(move core: segment_log.engine.Core, body: SegmentLog -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { E } {
+    let log = new_log(move core)
+    defer release_log(move log)
+    scope {
+        let writer = fork { run_writer(log) }
+        defer {
+            stop_log(log)
+            let sealer = fork { run_sealer(log) }
+            std.tasks.Task.join_ok(move writer)
+            std.tasks.Task.join_ok(move sealer)
+        }
+        body(log)?
+    }
+}
+
+test "a key in a segment that waits for its closing run is found without a key index" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, segment_log.engine.Limits {}, false)?
+        drive_without_sealer(move core) { log =>
+            assert appended(send(log, [under("k0", "a", "p0"), under("k1", "b", "p1")])?, [position(0, 0), position(1, 0)])
+            assert appended(send(log, [under("k2", "c", "p2")])?, [position(2, 0)])
+            assert !segment_log.testing.has_roll_run(std.sys.Fs.read(segment_log.testing.SEGMENT)?)
+            assert matched(send(log, [under("k2", "c", "p2"), under("k1", "b", "p1")])?, [position(2, 0), position(1, 0)])
+            assert send(log, [under("k0", "a", "x")])? == Result.Err(.KeyConflict { index: 0 })
+            assert send(log, [under("k3", "a", "x"), under("k0", "a", "p0")])? == Result.Err(.PartialRetry)
+            assert !segment_log.testing.has_roll_run(std.sys.Fs.read(segment_log.testing.SEGMENT)?)
+        }
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && !found.pending && found.payloads == ["p0", "p1", "p2"]
+    }
+}
+
+test "a lookup never reads a segment without keys" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, segment_log.engine.Limits { log_filter: .Off }, false)?
+        drive(move core) { log =>
+            assert appended(send(log, [under("k0", "a", "p0")])?, [position(0, 0)])
+            for i in 1..4u64 { assert appended(send(log, [plain("s$i", "p$i")])?, [position(i, 0)]) }
+            // Any read of segments 1 and 2 would end the log.
+            std.sys.Fs.write("/log/${segment_log.testing.name_of(1)}", b"no segment")?
+            std.sys.Fs.write("/log/${segment_log.testing.name_of(2)}", b"")?
+            assert matched(send(log, [under("k0", "a", "p0")])?, [position(0, 0)])
+            assert appended(send(log, [under("k1", "a4", "p4")])?, [position(4, 0)])
+            assert log.poison_cause() is .None
+        }
+    }
+}
+
+priv fn own_record(stream: str, revision: u64) -> NewRecord {
+    let r = under("$stream-$revision", stream, "$stream$revision")
+    if revision == 0 { r } else { after(revision - 1, r) }
+}
+
+/// Appends keyed records and sends each submit again at once, and an older one.
+priv fn retrying_caller(log: SegmentLog, name: str, rounds: u64) -> bool needs { std.sys.Clock } fails { AppendError } {
+    let offsets: Vec<u64> = []
+    for i in 0..rounds {
+        let done = send(log, [own_record(name, i)])?
+        let .Ok(c) = done else { return false }
+        if c.deduplicated { return false }
+        offsets.push(c.records[0].offset)
+        for r in [i, i / 2, 0] {
+            if !matched(send(log, [own_record(name, r)])?, [position(offsets[r], r)]) { return false }
+        }
+    }
+    true
+}
+
+test "retries stay right while rolls overtake the closing runs" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        SegmentLog.scoped("/log", Options { roll_bytes: 1, linger: std.time.Duration { ns: 0 } }) { log =>
+            scope {
+                let a = fork { (try retrying_caller(log, "a", 5)).ok() ?? false }
+                let b = fork { (try retrying_caller(log, "b", 5)).ok() ?? false }
+                assert std.tasks.Task.join_ok(move a)
+                assert std.tasks.Task.join_ok(move b)
+            }
+        }?
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && found.payloads.len() == 10 && !repeats_a_key(found)
+    }
+}
+
+test "a new key that shares a hash with stored ones is appended, and retries still match" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for log_filter in [segment_log.engine.FilterBuild.Inline, .Off] {
+            let _ = std.sim.Disk.run(.Reset)?
+            // Every key has hash 0.
+            let limits = segment_log.engine.Limits { key_hash_mask: 0, log_filter }
+            let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, limits, false)?
+            drive(move core) { log =>
+                for i in 0..5u64 {
+                    assert appended(send(log, [under("x$i", "x$i", "p$i"), under("y$i", "y$i", "q$i")])?, [position(2 * i, 0), position(2 * i + 1, 0)])
+                }
+                for i in 0..5u64 {
+                    assert matched(send(log, [under("y$i", "y$i", "q$i"), under("x$i", "x$i", "p$i")])?, [position(2 * i + 1, 0), position(2 * i, 0)])
+                    assert send(log, [under("y$i", "y$i", "p$i")])? == Result.Err(.KeyConflict { index: 0 })
+                }
+            }
+        }
+    }
+}

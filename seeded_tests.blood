@@ -1,0 +1,396 @@
+/// Seeded runs of a whole log against a model in memory: submits with random expected revisions and
+/// keys used again, retries, reads beside the writer, rolls, failed writes and flushes, also during
+/// open, clean closes, power cuts, reopens and a seal (rust: acceptance/model.rs, seeded.rs,
+/// tests/simulation.rs). The model here is `KeyModel`, plus the records themselves.
+namespace segment_log
+
+/// The writes and flushes left before one fails. 0 fails none.
+priv struct Flaky {
+    left: u64 = 0
+    /// A write that fails has put half of its bytes.
+    half: bool = false
+    failed: u64 = 0
+}
+
+priv fn strikes(flaky: std.sync.Shared<std.sync.Mutex<Flaky>>) -> bool {
+    std.sync.Shared.with_mutex(flaky) { mut f =>
+        if f.left == 0 { return false }
+        f.left -= 1
+        if f.left == 0 { f.failed += 1 }
+        f.left == 0
+    }
+}
+
+priv layer FlakyFs(move flaky: std.sync.Shared<std.sync.Mutex<Flaky>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if strikes(flaky) {
+            let half = std.sync.Shared.with_mutex(flaky) { mut f => f.half }
+            if half { let _ = std.sys.Fs.write_at(fd, at, bytes[0..bytes.len() / 2])? }
+            fail std.sys.IoError { kind: .Other { code: 5 }, path: "flaky" }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if strikes(flaky) { fail std.sys.IoError { kind: .Other { code: 5 }, path: "flaky" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn arm(flaky: std.sync.Shared<std.sync.Mutex<Flaky>>, left: u64, half: bool) {
+    std.sync.Shared.with_mutex(flaky) { mut f =>
+        f.left = left
+        f.half = half
+    }
+}
+
+/// One record that the model says was written.
+priv struct Kept {
+    key: str
+    stream: str
+    payload: str
+    revision: u64
+}
+
+/// What the model holds: every record that was taken, durable or not, where each submit ends, and how
+/// many records are certainly durable.
+priv struct History {
+    model: KeyModel
+    records: Vec<Kept>
+    /// The record counts at which a submit ends.
+    ends: Vec<u64>
+    acked: u64
+    /// Submits that were taken, to send again.
+    sent: Vec<Vec<Drawn>>
+}
+
+/// What a run met, so that a test can tell that it was not idle.
+@derive(Copy)
+priv struct Seen {
+    appended: u64 = 0
+    matched: u64 = 0
+    refused: u64 = 0
+    failures: u64 = 0
+    reopened: u64 = 0
+    lost: u64 = 0
+    /// Calls that the fault layer failed.
+    struck: u64 = 0
+}
+
+priv fn copied(submit: Vec<Drawn>) -> Vec<Drawn> {
+    let all: Vec<Drawn> = []
+    for r in submit { all.push(Drawn { key: r.key.clone(), stream: r.stream.clone(), payload: r.payload.clone(), expected: r.expected }) }
+    all
+}
+
+/// Whether a record read is the one the model has at its offset.
+priv fn is_kept_at(got: Record, records: Vec<Kept>, offset: u64) -> bool {
+    if offset >= records.len() || got.offset != offset { return false }
+    let want: view Kept = records[offset]
+    let key = match got.key {
+        .Some(k) => std.slice.eq(k.view_of(), std.bytes.of_str(want.key)),
+        .None => want.key == "",
+    }
+    key && got.revision == want.revision && std.slice.eq(got.stream.view_of(), std.bytes.of_str(want.stream)) && std.slice.eq(got.payload.view_of(), std.bytes.of_str(want.payload))
+}
+
+/// Whether one read from `from` gave the model's records from there, and as many as asked for and
+/// durable. `least` records are certainly durable.
+priv fn read_agrees(log: SegmentLog, records: Vec<Kept>, from: u64, max: u64, least: u64) -> bool needs { std.sys.Fs } {
+    let before = log.watermark()
+    match try log.read(from, max) {
+        .Ok(got) => {
+            for i in 0..got.len() { if !is_kept_at(got[i], records, from + i) { return false } }
+            let there = if before > from { std.num.min(max, before - from) } else { 0u64 }
+            before >= least && got.len() >= there && got.len() <= max
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Whether the whole log is the model: records, watermark and every stream's head.
+priv fn agrees(log: SegmentLog, h: History) -> bool needs { std.sys.Fs } {
+    if log.watermark() != h.records.len() { return false }
+    if !read_agrees(log, h.records, 0, std.u64.MAX, h.records.len()) { return false }
+    for (stream, revision) in h.model.heads.entries() {
+        let head = log.stream_head(segment_log.testing.bytes(stream))
+        if !(head is .Some(at) && at.revision == revision) { return false }
+    }
+    true
+}
+
+/// Cuts the history to the first `n` records, which the disk kept.
+priv fn keep(mut h: History, n: u64) {
+    h.records.truncate(n)
+    let ends: Vec<u64> = []
+    for e in h.ends { if e <= n { ends.push(e) } }
+    h.ends = ends
+    let model = KeyModel { keys: Map.new(), heads: Map.new(), payloads: [] }
+    for i in 0..n {
+        let r: view Kept = h.records[i]
+        if r.key != "" { model.keys.insert(r.key.clone(), Known { stream: r.stream.clone(), payload: r.payload.clone(), offset: i, revision: r.revision }) }
+        model.heads.insert(r.stream.clone(), r.revision)
+        model.payloads.push(r.payload.clone())
+    }
+    h.model = model
+    h.acked = n
+    h.sent = []
+}
+
+/// Queues a few submits at once, some of them retries, reads beside the writer and judges every
+/// answer. Returns false once the log is poisoned, after which the history may be ahead of the disk.
+priv fn batch(log: SegmentLog, mut h: History, mut state: u64, mut seen: Seen, faults: bool) -> bool needs { std.r#test.Asserts, std.sys.Clock, std.sys.Fs } fails { std.tasks.Cancelled } {
+    let inbox = Completions.new()
+    defer inbox.close()
+    let want: Vec<Result<Committed, CommitError>> = []
+    let healthy = true
+    for _ in 0..1 + draw(mut state, 6) {
+        let submit = if h.sent.len() > 0 && draw(mut state, 4) == 0 { copied(h.sent[draw(mut state, h.sent.len())]) } else { draw_submit(h.model, mut state) }
+        // Fourteen keys are soon all used, so half the submits go without.
+        if draw(mut state, 2) == 0 { for i in 0..submit.len() { submit[i].key = "" } }
+        if repeats(submit) { continue }
+        match try log.append_to(to_submit(submit), inbox, want.len()) {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.r#test.assert_msg(faults && e is .Poisoned, "append refused: $e")
+                healthy = false
+                break
+            },
+        }
+        let answer = judge(mut h.model, submit)
+        if answer is .Ok(c) && !c.deduplicated {
+            for i in 0..submit.len() { h.records.push(Kept { key: submit[i].key.clone(), stream: submit[i].stream.clone(), payload: submit[i].payload.clone(), revision: c.records[i].revision }) }
+            h.ends.push(h.records.len())
+            h.sent.push(copied(submit))
+        }
+        want.push(answer)
+    }
+    let from = draw(mut state, h.records.len() + 2)
+    std.r#test.assert_msg(read_agrees(log, h.records, from, draw(mut state, 8), h.acked), "a read beside the writer, from $from")
+    let done: Vec<Completion> = []
+    while inbox.wait(mut done)? > 0 {}
+    std.r#test.assert_msg(done.len() == want.len(), "${done.len()} answers to ${want.len()} submits")
+    done.sort_by { a, b => a.token.cmp(b.token) }
+    for d in done {
+        match d.result {
+            .Err(.Indeterminate) | .Err(.Poisoned) => {
+                std.r#test.assert_msg(faults, "a failure without a fault: ${word(d.result)}")
+                seen.failures += 1
+                healthy = false
+            },
+            _ => {
+                // Nothing new is written after a failure, so no later answer can say it was.
+                std.r#test.assert_msg(d.result == want[d.token], "submit ${d.token} got ${word(d.result)}, not ${word(want[d.token])}")
+                if d.result is .Ok(c) {
+                    if c.deduplicated { seen.matched += 1 } else {
+                        seen.appended += 1
+                        h.acked = std.num.max(h.acked, c.records[c.records.len() - 1].offset + 1)
+                    }
+                } else {
+                    seen.refused += 1
+                }
+            },
+        }
+    }
+    let at = draw(mut state, h.acked + 1)
+    std.r#test.assert_msg(read_agrees(log, h.records, at, 1 + draw(mut state, 5), h.acked), "a read from $at")
+    healthy
+}
+
+/// One open of the log: finds what the disk kept, checks it against the history and goes on.
+priv fn session(mut h: History, mut state: u64, mut seen: Seen, options: Options, faults: bool, seals: bool, flaky: std.sync.Shared<std.sync.Mutex<Flaky>>) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OpenError, std.tasks.Cancelled, SealError } {
+    SegmentLog.scoped("/log", options.clone()) { log =>
+        let n = log.watermark()
+        std.r#test.assert_msg(n >= h.acked && n <= h.records.len(), "kept $n records of ${h.records.len()}, ${h.acked} of them acknowledged")
+        std.r#test.assert_msg(n == 0 || h.ends.contains(n), "a submit was kept in part: $n records")
+        if n < h.records.len() { seen.lost += 1 }
+        keep(mut h, n)
+        std.r#test.assert_msg(agrees(log, h), "the reopened log differs")
+        // Else the fault was armed before the open.
+        if faults && draw(mut state, 3) > 0 { arm(flaky, 1 + draw(mut state, 8), draw(mut state, 2) == 0) }
+        for _ in 0..1 + draw(mut state, 5) {
+            if !batch(log, mut h, mut state, mut seen, faults)? { break }
+        }
+        if seals && log.poison_cause() is .None {
+            log.seal()?
+            std.r#test.assert_msg(agrees(log, h), "the sealed log differs")
+        }
+    }?
+    seen.reopened += 1
+}
+
+priv fn run(seed: u64, sessions: u64) -> Seen needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, std.tasks.Cancelled, SealError } {
+    let state = seed * 7919 + 5
+    let seen = Seen {}
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    let h = History { model: KeyModel { keys: Map.new(), heads: Map.new(), payloads: [] }, records: [], ends: [], acked: 0, sent: [] }
+    let options = Options {
+        roll_bytes: [1u64, 200, 700, 1_000_000][draw(mut state, 4)]
+        group_byte_cap: [120u64, 400, 1_048_576][draw(mut state, 3)]
+        linger: std.time.Duration { ns: [0i64, 1_000_000][draw(mut state, 2)] }
+    }
+    let flaky = std.sync.Shared.new_mutex(Flaky {})
+    defer std.sync.Shared.release_mutex(move flaky)
+    provide { FlakyFs(flaky.share()) } {
+        for s in 0..sessions {
+            // A clean close, a failed call, a power cut at the end, or both.
+            let trouble = draw(mut state, 4)
+            let faults = trouble == 1 || trouble == 3
+            arm(flaky, 0, false)
+            if faults && draw(mut state, 3) == 0 { arm(flaky, 1 + draw(mut state, 8), draw(mut state, 2) == 0) }
+            let failed = try {
+                session(mut h, mut state, mut seen, options, faults, false, flaky)?
+                ""
+            } catch {
+                OpenError.Io(e) => "${e.kind}",
+                _ => "not an I/O error",
+            }
+            std.r#test.assert_msg(failed == "" || (faults && failed != "not an I/O error"), "the session failed: $failed")
+            arm(flaky, 0, false)
+            if trouble >= 2 { let _ = std.sim.Disk.run(.CutCrash { seed: seed * 31 + s })? }
+        }
+        session(mut h, mut state, mut seen, options, false, true, flaky)?
+        // Sealed: the same records, and no append.
+        SegmentLog.scoped("/log", options.clone()) { log =>
+            std.r#test.assert_msg(agrees(log, h), "after the seal")
+            assert refused_append(log)
+        }?
+    }
+    seen.struck = std.sync.Shared.with_mutex(flaky) { mut f => f.failed }
+    let found = segment_log.testing.survey("/log")?
+    std.r#test.assert_msg(found.wrong is .None && found.payloads == h.model.payloads, "the files differ from the model")
+    seen
+}
+
+priv fn refused_append(log: SegmentLog) -> bool needs { std.sys.Clock } {
+    try { log.append(Submit { records: [plain("z", "z")] })?.release(); false } catch { AppendError.Sealed => true, _ => false }
+}
+
+// MODEL, ORACLE.seeded, STEPPED-CRASH, REV-EXPECTED.fixed, ORACLE-1 to ORACLE-12
+@timeout(ms: 300_000)
+test "seeded runs with retries, reads, faults, power cuts and a seal agree with a model" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let total = Seen {}
+        for i in 0..3u64 {
+            let seen = run(seed * 3 + i, 6)?
+            total.appended += seen.appended
+            total.matched += seen.matched
+            total.refused += seen.refused
+            total.failures += seen.failures
+            total.struck += seen.struck
+        }
+        std.r#test.assert_msg(total.appended > 10 && total.matched > 2 && total.refused > 2 && total.struck > 0, "idle: ${total.appended} ${total.matched} ${total.refused} ${total.struck} ${total.failures}")
+    }
+}
+
+/// Submits as `batch` draws them, sent one by one. Returns the accepted ones.
+priv fn send_drawn(seed: u64, count: u64) -> (Vec<Vec<Drawn>>, Vec<Position>, u64) needs { std.r#test.Asserts, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OpenError, AppendError } {
+    let state = seed
+    let m = KeyModel { keys: Map.new(), heads: Map.new(), payloads: [] }
+    let taken: Vec<Vec<Drawn>> = []
+    let positions: Vec<Position> = []
+    let refused: u64 = 0
+    SegmentLog.scoped("/log", Options { roll_bytes: 300, linger: std.time.Duration { ns: 0 } }) { log =>
+        for _ in 0..count {
+            let submit = draw_submit(m, mut state)
+            if repeats(submit) { continue }
+            let pending = log.append(to_submit(submit))?
+            let got = try pending.wait()
+            let want = judge(mut m, submit)
+            std.r#test.assert_msg(got == want, "${word(got)}, not ${word(want)}")
+            match got {
+                .Ok(c) => if !c.deduplicated {
+                    for p in c.records { positions.push(p) }
+                    taken.push(copied(submit))
+                },
+                .Err(_) => { refused += 1 },
+            }
+        }
+    }?
+    (move taken, move positions, refused)
+}
+
+// REV-NO-OFFSET.model
+test "refused submits use no offset and no revision: the log without them is the same" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let (taken, positions, refused) = send_drawn(seed * 131 + 7, 60)?
+        assert refused > 0 && taken.len() > 3
+        let with_them = segment_log.testing.survey("/log")?.payloads
+        let _ = std.sim.Disk.run(.Reset)?
+        let again: Vec<Position> = []
+        SegmentLog.scoped("/log", Options { roll_bytes: 300, linger: std.time.Duration { ns: 0 } }) { log =>
+            for submit in taken {
+                let got = try log.append(to_submit(submit))?.wait()
+                if got is .Ok(c) { for p in c.records { again.push(p) } } else { assert false }
+            }
+        }?
+        assert again == positions
+        assert segment_log.testing.survey("/log")?.payloads == with_them
+    }
+}
+
+/// A submit whose sizes are drawn around every limit, and what `append` must say of it.
+priv fn sized_submit(mut state: u64, cap: u64, budget: u64) -> (Submit, str) {
+    let records: Vec<NewRecord> = []
+    let count = draw(mut state, 5)
+    let bytes: u64 = 0
+    let why = ""
+    let keys: Vec<u64> = []
+    let repeated = false
+    for i in 0..count {
+        let stream = [0u64, 1, 2, 40, 1024, 1025][draw(mut state, 6)]
+        let key = [0u64, 0, 1, 2, 256, 257][draw(mut state, 6)]
+        let payload = draw(mut state, 300)
+        let keyed = draw(mut state, 2) == 0 || key > 0
+        if why == "" && (stream < 1 || stream > 1024) { why = "stream length outside limits" }
+        if why == "" && keyed && (key < 1 || key > 256) { why = "key length outside limits" }
+        // Keys of one length are alike when they have the same filling.
+        let fill = draw(mut state, 2)
+        if keyed {
+            let id = key * 2 + fill
+            if keys.contains(id) { repeated = true }
+            keys.push(id)
+        }
+        bytes += stream + payload + (if keyed { key } else { 0 })
+        records.push(NewRecord { stream: Vec.filled(stream, 's'), expected: .Empty, key: if keyed { .Some(Vec.filled(key, fill.to_u8())) } else { .None }, payload: Vec.filled(payload, i.to_u8()) })
+    }
+    let body = segment_log.codec.GROUP_HEADER_LEN + count * segment_log.codec.ENTRY_HEADER_LEN + bytes
+    let charge = 512 + 160 * count + bytes
+    let want = if count == 0 { "empty submit" }
+    else if why != "" { why }
+    else if repeated { "repeated key" }
+    else if body > cap || charge > budget { "too large" }
+    else { "taken" }
+    (Submit { records }, want)
+}
+
+// ADM-SIZE.oracle
+test "what append refuses for good is what an independent count of the sizes says" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let state = seed * 17 + 3
+        let met: Vec<str> = []
+        for _ in 0..4u64 {
+            let cap = 100 + draw(mut state, 1500)
+            let budget = 600 + draw(mut state, 2500)
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options { group_byte_cap: cap, pending_byte_budget: budget, linger: std.time.Duration { ns: 0 } }) { log =>
+                for _ in 0..80u64 {
+                    let (submit, want) = sized_submit(mut state, cap, budget)
+                    let got = try {
+                        // A conflict or a wrong revision is an answer, so the submit was taken.
+                        let _ = try log.append(move submit)?.wait()
+                        "taken"
+                    } catch {
+                        AppendError.Invalid(why) => why.clone(),
+                        AppendError.TooLarge => "too large",
+                        _ => "other",
+                    }
+                    assert got == want
+                    if !met.contains(got) { met.push(got.clone()) }
+                }
+            }?
+        }
+        assert met.contains("taken") && met.contains("too large") && met.contains("repeated key")
+    }
+}

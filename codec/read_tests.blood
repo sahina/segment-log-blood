@@ -1,0 +1,162 @@
+// What reads check a frame with: the multiplying CRC against std's table, and `decode_marked` against
+// `decode`.
+namespace segment_log.codec
+
+priv fn noise(len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len + 8)
+    for i in 0..len / 8 + 1 { out.push_u64_le((i + 1).wrapping_mul(0x9e3779b97f4a7c15) ^ (i << 7)) }
+    out.resize(len, 0)
+    out
+}
+
+/// Both forms of the CRC over `d`, continued from `crc`.
+priv fn check_crc(crc: u32, d: [u8]) {
+    let want = std.hash.crc32c_from(crc, d)
+    assert crc32c_from(crc, d) == want
+    let word = crc ^ 0x5bd1_e995u32
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(word)
+    assert crc32c_word_from(crc, word, d) == std.hash.crc32c_from(std.hash.crc32c_from(crc, bytes.view_of()), d)
+}
+
+test "the read CRC is std's for every length, start and alignment" {
+    let data = noise(1_100_000)
+    let d = data.view_of()
+    let crc: u32 = 0
+    // Every length around the changes of 4, 8 and 20 lanes, from another start and place each time.
+    for n in 0..1300u64 {
+        let at = n * 13 % 97
+        check_crc(crc, d[at..at + n])
+        crc = std.hash.crc32c_from(crc, d[n..n + 5])
+    }
+    for start in [0u32, 1, 0x8000_0000, 0xffff_ffff] {
+        for n in [31u64, 32, 63, 127, 128, 319, 320, 333] { check_crc(start, d[1..1 + n]) }
+    }
+    for n in [4095u64, 4096, 65_535, 65_536, 65_537, 795_213, 1_048_576] { check_crc(crc, d[3..3 + n]) }
+    let zeros = std.bytes.Bytes.zeroed(5000)
+    for n in [32u64, 100, 320, 4999] { check_crc(0xffff_ffffu32, zeros.view_range(0, n)) }
+}
+
+priv fn marked_error(log: LogId, bytes: [u8], mut marks: Vec<u64>) -> Option<Error> {
+    try {
+        let _ = decode_marked(log, bytes, mut marks)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+/// `decode_marked` accepts what `decode` accepts, fails with the same error, and finds each record.
+priv fn check_marked(log: LogId, bytes: [u8]) {
+    let marks: Vec<u64> = [7, 7, 7]
+    match try decode(log, bytes) {
+        .Ok(frame) => match frame.body {
+            .Group(g) => {
+                let head = (try decode_marked(log, bytes, mut marks)).ok()
+                assert head is .Some(h) && h.epoch == frame.epoch && h.base_offset == frame.base_offset && h.count == g.count
+                assert marks.len() == g.count + 1 && marks[g.count] == bytes.len()
+                let at: u64 = 0
+                for i in 0..g.count {
+                    assert marks[i] == record_position(at)
+                    let _ = next_entry(g.records, mut at)
+                }
+            },
+            _ => assert marked_error(log, bytes, mut marks) == .Some(.Kind),
+        },
+        .Err(e) => {
+            let got = marked_error(log, bytes, mut marks)
+            // `decode` goes on to check the body of another kind of frame.
+            assert got == .Some(e) || (got == .Some(.Kind) && bytes[8] != KIND_GROUP)
+        },
+    }
+}
+
+/// A group of `count` records with payloads of up to `payload` bytes.
+priv fn group_of(log: LogId, count: u64, payload: u64) -> std.bytes.Bytes fails { Error } {
+    let data = noise(payload + 40)
+    let entries: Vec<Entry> = []
+    for i in 0..count {
+        let d = data.view_of()
+        entries.push(Entry { stream: d[0..1 + i % 20], key: if i % 3 == 0 { .None } else { .Some(d[1..2 + i % 9]) }, payload: d[0..i * 37 % (payload + 1)], revision: i })
+    }
+    let out = std.bytes.Bytes.new()
+    encode_group(log, 3, 1000, 5, entries, mut out)?
+    out
+}
+
+test "reads refuse a group exactly as decode does" (seed: u64, mut t: std.Tape) {
+    let log = test_log()
+    // One part of a frame, and two. The second costs the VM much, so it is changed less often.
+    for large in [false, true] {
+        let frame = if large { group_of(log, 100, 1500)? } else { group_of(log, 1 + t.pick(6), 60)? }
+        assert (frame.len() > MARK_STEP) == large
+        check_marked(log, frame.view_of())
+        for _ in 0..if large { 1u64 } else { 24 } {
+            let changed = copy_of(frame.view_of())
+            // Often a header field, where a change does the most.
+            let at = if t.bool() { t.pick(std.num.min(60, changed.len())) } else { t.pick(changed.len()) }
+            changed.set(at, t.pick(256).to_u8())
+            check_marked(log, changed.view_of())
+            // The same with a CRC that holds, so that the later checks decide.
+            reseal(log, mut changed)
+            check_marked(log, changed.view_of())
+            let cut = copy_of(frame.view_of())
+            cut.resize(8 + 24 + t.pick(frame.len()), 0)
+            check_marked(log, cut.view_of())
+            reseal(log, mut cut)
+            check_marked(log, cut.view_of())
+        }
+    }
+}
+
+test "reads refuse a record that crosses a part's end or the frame's" {
+    let log = test_log()
+    let frame = group_of(log, 400, 1500)?
+    let marks: Vec<u64> = []
+    let _ = decode_marked(log, frame.view_of(), mut marks)?
+    assert frame.len() > 3 * MARK_STEP
+    for i in 0..400u64 {
+        // Only the records at the ends of parts, and the last ones.
+        if marks[i] / MARK_STEP == (marks[i + 1] + 16) / MARK_STEP && i < 397 { continue }
+        for change in [1u8, 128] {
+            for field in [0u64, 2, 4, 6] {
+                let bad = copy_of(frame.view_of())
+                bad.set(marks[i] + field, bad.view_of()[marks[i] + field] ^ change)
+                check_marked(log, bad.view_of())
+                reseal(log, mut bad)
+                check_marked(log, bad.view_of())
+                assert decode_error(log, bad.view_of()) is .Some(_)
+            }
+        }
+    }
+}
+
+test "the largest group, the largest frame, and one flipped byte in each part" {
+    let log = test_log()
+    let stream = repeated(1, 1)
+    let payload = repeated(3, GROUP_BODY_LIMIT - GROUP_HEADER_LEN - ENTRY_HEADER_LEN - 1)
+    let entries: Vec<Entry> = [entry_of(stream, .None, payload)]
+    let out = std.bytes.Bytes.new()
+    encode_group(log, 1, 0, 0, entries, mut out)?
+    let marks: Vec<u64> = []
+    assert out.len() == ENVELOPE_LEN + GROUP_BODY_LIMIT && marked_error(log, out.view_of(), mut marks) == .None
+    for at in [4u64, 40, 65_535, 65_536, out.len() - 65_536, out.len() - 1] {
+        out.set(at, out.view_of()[at] ^ 1)
+        assert marked_error(log, out.view_of(), mut marks) == .Some(.Crc) && decode_error(log, out.view_of()) == .Some(.Crc)
+        out.set(at, out.view_of()[at] ^ 1)
+    }
+    out.push_byte(0)
+    reseal(log, mut out)
+    assert marked_error(log, out.view_of(), mut marks) == .Some(.Length)
+
+    // No group is this large, but a footer or a key frame can be. The CRC, then the refusal of its layout.
+    let largest = std.bytes.Bytes.zeroed(ENVELOPE_LEN + FRAME_BODY_LIMIT)
+    largest.set(8, KIND_FOOTER)
+    reseal(log, mut largest)
+    assert decode_error(log, largest.view_of()) == .Some(.Length)
+    largest.set(largest.len() - 1, 1)
+    assert decode_error(log, largest.view_of()) == .Some(.Crc)
+    largest.push_byte(0)
+    reseal(log, mut largest)
+    assert decode_error(log, largest.view_of()) == .Some(.Length)
+}

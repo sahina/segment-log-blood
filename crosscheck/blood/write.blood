@@ -1,0 +1,66 @@
+/// Writes the workload of crosscheck/README.md, as `segment-log-crosscheck write` does:
+///
+///     write DIR --seed S --records N --streams K --payload-len L [--keyed] [--per-submit M] [--roll-bytes B] [--retry-after] [--seal] [--from-record N0]
+///
+/// Without `--from-record` DIR must be missing or empty. With it, DIR is an unsealed log of exactly the
+/// workload's records below N0, and this appends the rest.
+///
+/// `--retry-after` then checks the keys as the referee's `retry` does, and prints the same lines, before
+/// the log is closed or sealed: every submit again, a changed record, and a mix of old and new.
+///
+/// Any error exits 2, and an answer other than the expected one 1.
+namespace segment_log_tools.write
+
+priv const USAGE: str = "usage: write DIR --seed S --records N --streams K --payload-len L [--keyed] [--per-submit M] [--roll-bytes B] [--retry-after] [--seal] [--from-record N0]"
+
+/// Each submit from record `from` on, committed before the next, and each answer checked.
+priv fn append_all(log: segment_log.SegmentLog, params: segment_log_tools.workload.Params, from: u64) needs { std.sys.Clock } fails { segment_log_tools.workload.Refused } {
+    let w = segment_log_tools.workload.new_workload(params)
+    // The records below `from` count for the generator's state and the streams' revisions.
+    while w.offset < from { let _ = segment_log_tools.workload.next_submit(mut w, params, 1) }
+    while segment_log_tools.workload.next_submit(mut w, params, params.per_submit) is .Some(one) {
+        let (submit, positions) = one
+        let got = segment_log_tools.workload.answer(log, submit)?
+        if got is .Err(e) { fail segment_log_tools.workload.Refused { why: "$e" } }
+        if got.ok() != Option.Some(segment_log.Committed { records: positions, deduplicated: false }) {
+            fail segment_log_tools.workload.Refused { why: "the log gave other positions than the workload before offset ${w.offset}" }
+        }
+    }
+}
+
+priv fn run(args: segment_log_tools.workload.Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } fails { segment_log_tools.workload.Refused, segment_log_tools.workload.Mismatch, std.sys.IoError } {
+    let params = args.workload()?
+    params.records = args.required("--records")?
+    let start = args.number("--from-record")
+    if start is .Some(from) {
+        if from > params.records { fail segment_log_tools.workload.Refused { why: "--from-record is larger than --records" } }
+        if from % params.per_submit != 0 { fail segment_log_tools.workload.Refused { why: "--from-record must be a multiple of --per-submit" } }
+    }
+    if args.flag("--retry-after") && (!params.keyed || params.records == 0) { fail segment_log_tools.workload.Refused { why: "--retry-after needs --keyed and a record" } }
+    let .Some(dir) = args.dir else { fail segment_log_tools.workload.Refused { why: USAGE.clone() } }
+    let options = segment_log.Options {}
+    if args.number("--roll-bytes") is .Some(bytes) { options.roll_bytes = bytes }
+    if start is .None && std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() { fail segment_log_tools.workload.Refused { why: "$dir is not empty" } }
+    let owner = if start is .Some(_) { segment_log_tools.workload.open_existing(dir, options)? } else { segment_log_tools.workload.open_log(dir, options)? }
+    defer owner.close()
+    if start is .Some(from) && owner.log.watermark() != from { fail segment_log_tools.workload.Refused { why: "$dir holds ${owner.log.watermark()} records, but --from-record is $from" } }
+    append_all(owner.log, params, start ?? 0)?
+    if args.flag("--retry-after") { segment_log_tools.workload.retry_all(owner.log, params)? }
+    if args.flag("--seal") { owner.log.seal() catch { e => fail segment_log_tools.workload.Refused { why: "$e" } } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    try {
+        run(segment_log_tools.workload.Args.parse(std.os.args(), ["--seed", "--records", "--streams", "--payload-len", "--per-submit", "--roll-bytes", "--from-record"], ["--keyed", "--retry-after", "--seal"], USAGE)?)?
+        0
+    } catch {
+        segment_log_tools.workload.Refused { why } => failed(why),
+        segment_log_tools.workload.Mismatch { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { kind, path } => failed("$kind $path"),
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $why")
+    2
+}

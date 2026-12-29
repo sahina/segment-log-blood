@@ -1,0 +1,217 @@
+/// Which submits share a group's one flush (rust: acceptance/durability.rs, durable_keys.rs,
+/// pending_keys.rs).
+namespace segment_log
+
+/// The group body size of `records` unkeyed records that have `bytes` of stream and payload in all.
+priv fn body_of(records: u64, bytes: u64) -> u64 {
+    segment_log.codec.GROUP_HEADER_LEN + records * segment_log.codec.ENTRY_HEADER_LEN + bytes
+}
+
+/// The payloads of each group on disk, oldest first, as one word each.
+priv fn groups_of(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words: Vec<str> = []
+    for segment in segment_log.testing.survey(dir)?.segments {
+        for group in segment.groups {
+            let word = ""
+            for r in group { word = "$word${std.text.from_utf8_lossy(r.payload.view_of())}" }
+            words.push(word)
+        }
+    }
+    words
+}
+
+// GROUP-FORMATION.zero, GROUP-FORMATION.cap
+test "what queued behind a flush shares the next, up to the cap, and nothing is split or overtaken" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        // Each record below is a one byte stream and a one byte payload.
+        let cases: Vec<(u64, Vec<str>)> = [
+            (1_048_576, ["0", "12345"]),
+            (body_of(2, 4), ["0", "1", "23", "45"]),
+            (body_of(3, 6), ["0", "123", "45"]),
+        ]
+        for (cap, want) in cases {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", Options { group_byte_cap: cap, linger: std.time.Duration { ns: 0 } }) { log =>
+                    let inbox = Completions.new()
+                    defer inbox.close()
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    queue_all(log, inbox, 0, [[plain("a", "0")]])?
+                    assert segment_log.testing.await_held(gate)
+                    segment_log.testing.forget(gate)
+                    // "4" alone would fit beside "1", but the two records before it do not.
+                    queue_all(log, inbox, 1, [[plain("b", "1")], [plain("c", "2"), plain("d", "3")], [plain("e", "4")], [plain("f", "5")]])?
+                    segment_log.testing.release(gate)
+                    assert drained(inbox)? == ["0: at 0", "1: at 1", "2: at 2", "3: at 4", "4: at 5"]
+                    // The held flush was noted before it was forgotten.
+                    assert segment_log.testing.calls_of(gate, "sync", ".seg") == want.len() - 1
+                    assert segment_log.testing.calls_of(gate, "write", ".seg") == want.len() - 1
+                }?
+            }
+            assert groups_of("/log")? == want
+        }
+    }
+}
+
+// GROUP-FORMATION.retrybytes, ANSWER-TIMING
+test "retries and refusals fill no group, and a retry does not overtake a submit left for the next" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            // Room for one record with a one byte stream and eight of payload.
+            SegmentLog.scoped("/log", Options { group_byte_cap: body_of(1, 9), linger: std.time.Duration { ns: 0 } }) { log =>
+                let inbox = Completions.new()
+                defer inbox.close()
+                segment_log.testing.hold(gate, "sync", ".seg")
+                queue_all(log, inbox, 0, [[under("k", "s", "old")]])?
+                assert segment_log.testing.await_held(gate)
+                segment_log.testing.forget(gate)
+                queue_all(log, inbox, 1, [
+                    [plain("a", "12345678")],
+                    [under("k", "s", "old")],
+                    [under("k", "s", "other")],
+                    [plain("b", "12345678")],
+                    [under("k", "s", "old")],
+                ])?
+                segment_log.testing.hold(gate, "sync", ".seg")
+                segment_log.testing.release(gate)
+                assert segment_log.testing.await_held(gate)
+                std.sys.Clock.sleep(std.time.millis(1))
+                let early = polled(inbox)
+                assert early == ["0: at 0", "2: matched 0", "3: conflict 0"]
+                segment_log.testing.release(gate)
+                assert drained(inbox)? == ["1: at 1", "4: at 2", "5: matched 0"]
+                assert segment_log.testing.calls_of(gate, "sync", ".seg") == 2
+            }?
+        }
+    }
+}
+
+// GROUP-FORMATION.deferred
+test "a submit left for the next group has no key in the one before" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for fails in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                // Room for one record with a key.
+                SegmentLog.scoped("/log", Options { group_byte_cap: body_of(1, 3), linger: std.time.Duration { ns: 0 } }) { log =>
+                    let inbox = Completions.new()
+                    defer inbox.close()
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    queue_all(log, inbox, 0, [[plain("z", "0")]])?
+                    assert segment_log.testing.await_held(gate)
+                    queue_all(log, inbox, 1, [[under("a", "s", "1")], [under("a", "s", "1")], [under("b", "t", "2")], [under("b", "t", "2")]])?
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    segment_log.testing.release(gate)
+                    assert segment_log.testing.await_held(gate)
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    assert polled(inbox) == ["0: at 0"]
+                    if fails { segment_log.testing.release_failed(gate) } else { segment_log.testing.release(gate) }
+                    let got = drained(inbox)?
+                    assert got == if fails {
+                        ["1: indeterminate", "2: indeterminate", "3: poisoned", "4: poisoned"]
+                    } else {
+                        ["1: at 1", "2: matched 1", "3: at 2", "4: matched 2"]
+                    }
+                }?
+            }
+            if !fails { assert groups_of("/log")? == ["0", "1", "2"] }
+        }
+    }
+}
+
+// GROUP-FORMATION.late
+test "submits that a flush held past their linger share the next one, which does not wait again" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let linger = std.time.Duration { ns: 1_000_000_000 }
+            SegmentLog.scoped("/log", Options { linger }) { log =>
+                let inbox = Completions.new()
+                defer inbox.close()
+                segment_log.testing.forget(gate)
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let began = std.sys.Clock.now()
+                queue_all(log, inbox, 0, [[plain("a", "0")]])?
+                assert segment_log.testing.await_held(gate)
+                assert std.sys.Clock.now() - began >= 1_000_000_000
+                queue_all(log, inbox, 1, [[plain("b", "1")], [plain("c", "2")], [plain("d", "3")]])?
+                std.sys.Clock.sleep(linger)
+                let released = std.sys.Clock.now()
+                segment_log.testing.release(gate)
+                assert drained(inbox)? == ["0: at 0", "1: at 1", "2: at 2", "3: at 3"]
+                assert std.sys.Clock.now() - released < 100_000_000
+                assert segment_log.testing.calls_of(gate, "sync", ".seg") == 2
+            }?
+        }
+    }
+}
+
+// GROUP-FORMATION.late.recover
+test "a late group that fails is recovered whole or not at all" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        // 0 reopens the disk as the failure left it. The others cut the power first.
+        for crash in 0..5u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", Options { linger: std.time.Duration { ns: 20_000_000 } }) { log =>
+                    let inbox = Completions.new()
+                    defer inbox.close()
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    queue_all(log, inbox, 0, [[plain("s", "0")]])?
+                    assert segment_log.testing.await_held(gate)
+                    queue_all(log, inbox, 1, [[plain("a", "1")], [plain("b", "2")], [plain("c", "3")]])?
+                    std.sys.Clock.sleep(std.time.millis(30))
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    segment_log.testing.release(gate)
+                    assert segment_log.testing.await_held(gate)
+                    segment_log.testing.release_failed(gate)
+                    assert drained(inbox)? == ["0: at 0", "1: indeterminate", "2: indeterminate", "3: indeterminate"]
+                    assert says(log, [plain("e", "4")]) == "poisoned" && log.watermark() == 1
+                }?
+            }
+            if crash > 0 { let _ = std.sim.Disk.run(.CutCrash { seed: seed * 8 + crash })? }
+            SegmentLog.scoped("/log", NOW) { log =>
+                let back = log.read(0, 5)?
+                assert back.len() == 4 || (crash > 0 && back.len() == 1)
+                for i in 0..back.len() { assert back[i].offset == i && back[i].revision == 0 && back[i].payload == segment_log.testing.bytes("$i") }
+            }?
+        }
+    }
+}
+
+// GROUP-FORMATION.gather
+test "a submit admitted once a group stopped gathering goes to a later group" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log =>
+                assert appended(send(log, [under("k", "s", "0")])?, [position(0, 0)])
+                let inbox = Completions.new()
+                defer inbox.close()
+                segment_log.testing.hold(gate, "sync", ".seg")
+                queue_all(log, inbox, 0, [[plain("x", "1")]])?
+                assert segment_log.testing.await_held(gate)
+                queue_all(log, inbox, 1, [[plain("a", "2")], [under("k", "s", "0")], [plain("b", "3")]])?
+                // The writer stops at the retry's key lookup.
+                segment_log.testing.hold(gate, "read", ".seg")
+                segment_log.testing.release(gate)
+                assert segment_log.testing.await_held(gate)
+                std.sys.Clock.sleep(std.time.millis(1))
+                queue_all(log, inbox, 4, [[plain("z", "4")]])?
+                segment_log.testing.release(gate)
+                assert drained(inbox)? == ["0: at 1", "1: at 2", "2: matched 0", "3: at 3", "4: at 4"]
+            }?
+        }
+        assert groups_of("/log")? == ["0", "1", "23", "4"]
+    }
+}

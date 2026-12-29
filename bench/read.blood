@@ -1,0 +1,143 @@
+/// One reader on a sealed log, as `examples/readers_probe.rs sealed` of the Rust repo with one
+/// reader.
+///
+///     read DIR scan|random SECONDS BATCH [--owned]
+///
+/// `scan` reads from offset 0 in order and starts again at the end. `random` reads at a uniformly
+/// random offset below the watermark less BATCH. First it reads one record at the base offset of
+/// every segment, so that the timed reads find the frame tables built. The time of a call is the
+/// read alone, and the rate is over the time from the first call to the end of the last one.
+///
+/// Without `--owned` it reads into one reused batch (`read_into`), which the Rust API has nothing like.
+/// With it, each call returns records that own their bytes (`read`), as the Rust probe's `read` does.
+/// Either way each record's offset and payload length are checked, outside the call's time.
+namespace segment_log_bench.read
+
+priv const PAYLOAD: u64 = 256
+
+priv fn below(mut state: u64, n: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state % std.num.max(n, 1)
+}
+
+priv fn microseconds(sorted: Vec<u64>, percent: u64) -> str {
+    if sorted.len() == 0 { return "-" }
+    // Nearest rank.
+    let ns = sorted[(sorted.len() * percent + 99) / 100 - 1]
+    "${ns / 1000}.${ns % 1000 / 100}"
+}
+
+/// The base offsets of the segments that hold records, from the file names.
+priv fn bases(dir: str, history: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = Vec.new<u64>()
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.ends_with(".seg") { continue }
+        let digits: view str = entry.name[0..entry.name.len() - 4]
+        let base = std.num.parse_u64(digits) catch {
+            std.Malformed { .. } => history,
+            std.Overflow { .. } => history,
+        }
+        if base < history { found.push(base) }
+    }
+    found.sort_u64()
+    found
+}
+
+priv fn measure(mut reader: segment_log.LogReader, dir: str, random: bool, seconds: u64, size: u64, owned: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, segment_log.ReadError } {
+    let history = reader.watermark()
+    let batch = segment_log.ReadBatch.new()
+    let segments = bases(dir, history)?
+    let walked = std.perf.now_ns()
+    for base in segments {
+        reader.read_into(base, 1, std.u64.MAX, mut batch)?
+    }
+    let walk_us = (std.perf.now_ns() - walked) / 1000
+    std.sys.Stdio.write_out(std.bytes.of_str("WALK segments=${segments.len()} total_us=$walk_us\n").view_of())?
+
+    let took: Vec<u64> = Vec.with_capacity(1_000_000)
+    let records: u64 = 0
+    let cursor: u64 = 0
+    let state: u64 = 0x9e3779b97f4a7c15 ^ 1
+    let started = std.perf.now_ns()
+    let stop = started + seconds * 1_000_000_000
+    let now = started
+    while now < stop {
+        let from = if random {
+            below(mut state, if history > size { history - size } else { 0u64 })
+        } else {
+            if cursor >= history { cursor = 0 }
+            cursor
+        }
+        let began = std.perf.now_ns()
+        let got: u64 = 0
+        let call_ns: u64 = 0
+        if owned {
+            let read = reader.read(from, size)?
+            now = std.perf.now_ns()
+            call_ns = now - began
+            for i in 0..read.len() {
+                assert read[i].offset == from + i
+                assert read[i].payload.len() == PAYLOAD
+            }
+            got = read.len()
+        } else {
+            reader.read_into(from, size, std.u64.MAX, mut batch)?
+            now = std.perf.now_ns()
+            call_ns = now - began
+            for i in 0..batch.len() {
+                let record = batch.get(i)
+                assert record.offset == from + i
+                assert record.payload.len() == PAYLOAD
+            }
+            got = batch.len()
+        }
+        took.push(call_ns)
+        records += got
+        cursor = from + got
+    }
+    let elapsed = now - started
+    took.sort_u64()
+    let pattern = if random { "random" } else { "scan" }
+    let rate = records * 1_000_000_000 / std.num.max(elapsed, 1)
+    let shape = if owned { "owned" } else { "batch" }
+    let line = "READ kind=sealed readers=1 records_as=$shape pattern=$pattern batch=$size calls=${took.len()} records=$records records_per_s=$rate p50_us=${microseconds(took, 50)} p99_us=${microseconds(took, 99)}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let owned = args.len() == 5 && args[4] == "--owned"
+        if !(args.len() == 4 || owned) || !(args[1] == "scan" || args[1] == "random") {
+            std.sys.Stdio.eprintln("usage: read DIR scan|random SECONDS BATCH [--owned]")
+            return 2
+        }
+        let seconds = (try std.num.parse_u64(args[2])).ok() ?? 0
+        let size = (try std.num.parse_u64(args[3])).ok() ?? 0
+        if seconds == 0 || size == 0 {
+            std.sys.Stdio.eprintln("SECONDS and BATCH must be positive numbers")
+            return 2
+        }
+        match try segment_log.LogReader.open(args[0]) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: $e")
+                2u8
+            },
+            .Ok(reader) => {
+                let failure: str = ""
+                try { measure(mut reader, args[0], args[1] == "random", seconds, size, owned)? } catch {
+                    std.sys.IoError { kind, path } => failure = "$kind $path",
+                    segment_log.ReadError.Corrupt { segment, position } => failure = "segment $segment is corrupt at byte $position",
+                    segment_log.ReadError.Io(error) => failure = "${error.kind} ${error.path}",
+                    segment_log.ReadError.Closed => failure = "the log is closed",
+                }
+                reader.close()
+                if failure.is_empty() { return 0 }
+                std.sys.Stdio.eprintln("error: $failure")
+                1u8
+            },
+        }
+    }
+}

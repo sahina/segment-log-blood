@@ -1,0 +1,67 @@
+/// The last offsets and revisions, through `append` (rust: acceptance/counters.rs). No log can get
+/// there in a test, so the counters are set in the open log's state.
+namespace segment_log
+
+/// A core whose next offset is `next`, with these streams at these revisions.
+priv fn counted(next: u64, streams: [(str, u64)]) -> segment_log.engine.Core needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { OpenError } {
+    let core = segment_log.engine.prepare("/log", Options { linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits {}, false)?
+    core.published.with { mut p =>
+        p.watermark = next
+        p.newest = segment_log.engine.empty_segment(next, 1)
+        for (stream, revision) in streams { p.heads.insert(segment_log.testing.bytes(stream), StreamHead { revision, offset: 0 }) }
+    }
+    let slot = core.machine.with { mut m => std.mem.replace(mut m, Option.None) }
+    match move slot {
+        .Some(m) => {
+            m.active.base = next
+            let changed = Option.Some(move m)
+            core.machine.with { mut kept => std.mem.swap(mut kept, mut changed) }
+            match move changed { .Some(other) => segment_log.engine.Machine.close(move other), .None => {} }
+        },
+        .None => { assert false },
+    }
+    core
+}
+
+// COUNTER-EXHAUSTION.revision, COUNTER-EXHAUSTION.offset
+test "a submit past the last revision or offset is refused whole, and a smaller one still fits" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let max = std.u64.MAX
+        drive(counted(1, [("s".clone(), max - 1)])?) { log =>
+            let before = disk_edges()?
+            assert answer_word(send(log, [after(max - 1, plain("s", "1")), after(max, plain("s", "2"))])?) == "exhausted"
+            assert disk_edges()? == before && log.watermark() == 1 && log.stream_head(b"s") == Option<StreamHead>.Some(StreamHead { revision: max - 1, offset: 0 })
+            assert appended(send(log, [after(max - 1, plain("s", "1"))])?, [position(1, max)])
+            assert answer_word(send(log, [after(max, plain("s", "2"))])?) == "exhausted"
+            // The log is not poisoned, and other streams go on.
+            assert appended(send(log, [plain("other", "3")])?, [position(2, 0)])
+        }
+        let _ = std.sim.Disk.run(.Reset)?
+        drive(counted(max - 1, [])?) { log =>
+            let before = disk_edges()?
+            assert answer_word(send(log, [plain("a", "1"), plain("b", "2")])?) == "exhausted"
+            assert disk_edges()? == before && log.watermark() == max - 1 && log.stream_head(b"a") is .None
+            assert appended(send(log, [plain("a", "1")])?, [position(max - 1, 0)])
+            assert log.watermark() == max
+            let after_it = disk_edges()?
+            assert answer_word(send(log, [plain("b", "2")])?) == "exhausted" && disk_edges()? == after_it
+        }
+    }
+}
+
+// COUNTER-EXHAUSTION.first
+test "of a wrong revision and an exhausted one, the earlier record wins" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let max = std.u64.MAX
+        for flip in [false, true] {
+            let full: str = if flip { "z" } else { "a" }
+            let other: str = if flip { "a" } else { "z" }
+            let _ = std.sim.Disk.run(.Reset)?
+            drive(counted(max, [(full.clone(), max), (other.clone(), max)])?) { log =>
+                assert answer_word(send(log, [after(max, plain(full.clone(), "")), plain(other.clone(), "")])?) == "exhausted"
+                assert answer_word(send(log, [plain(other.clone(), ""), after(max, plain(full.clone(), ""))])?) == "wrong 0 at $max"
+                assert log.watermark() == max
+            }
+        }
+    }
+}

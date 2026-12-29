@@ -1,0 +1,938 @@
+/// Opening a log that a crash, a roll, a seal, damage or an older build left (rust: acceptance/
+/// recovery_fixtures.rs, open.rs, closing_runs.rs, summary_open.rs, damage_followed.rs, close_frame.rs,
+/// roll/layouts.rs, counters.rs). Each case gives the segment files, what `open` must say, and every
+/// byte that must be there afterwards.
+namespace segment_log
+
+priv struct Case {
+    name: str
+    files: Vec<segment_log.testing.File>
+    /// `open 3 at 2`: a log of 3 records whose writer has epoch 2. `sealed 3`. Or the error.
+    want: str
+    /// The files after an open that succeeds. A refused open changes nothing.
+    after: Vec<segment_log.testing.File>
+    /// What `LogReader` says, or "" for what `want` says of an error, and `NotSealed` for an unsealed log.
+    reader: str
+    /// What another open says, or "" for the same.
+    later: str
+    /// The records are not `p0`, `p1` and so on.
+    other_records: bool
+    options: Options
+    limits: segment_log.engine.Limits
+}
+
+priv fn case_of(name: str, move files: Vec<segment_log.testing.File>, want: str, move after: Vec<segment_log.testing.File>) -> Case {
+    Case { name: name.clone(), files: move files, want: want.clone(), after: move after, reader: "", later: "", other_records: false, options: Options {}, limits: segment_log.engine.Limits { log_filter: .Off } }
+}
+
+priv fn refused(name: str, move files: Vec<segment_log.testing.File>, want: str) -> Case { case_of(name, move files, want, []) }
+
+priv fn error_word(e: OpenError) -> str {
+    match e {
+        .Exhausted => "Exhausted",
+        .Locked => "Locked",
+        .InvalidOptions(_) => "InvalidOptions",
+        .Corrupt { segment, position } => "Corrupt $segment:$position",
+        .LogIdMismatch { segment } => "LogIdMismatch $segment",
+        .Gap { segment } => "Gap $segment",
+        .NotSealed => "NotSealed",
+        .UnsupportedVersion(v) => "UnsupportedVersion $v",
+        .Io(e) => match e.kind { .UnexpectedEof => "Io eof", .Other { code } => "Io $code", _ => "Io" },
+    }
+}
+
+/// Opens the log as a writer does and lets go of it at once. No thread runs and no close frame is
+/// written, as if the process died after the open. Checks every record when `plain_records`.
+priv fn open_only(options: Options, limits: segment_log.engine.Limits, plain_records: bool) -> str needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } {
+    word_of(try segment_log.engine.prepare("/log", options, limits, false), plain_records)
+}
+
+priv fn word_of(move opened: Result<segment_log.engine.Core, OpenError>, plain_records: bool) -> str needs { std.r#test.Asserts, std.sys.Fs } {
+    match move opened {
+        .Err(e) => error_word(e),
+        .Ok(core) => {
+            let word = describe(core, plain_records)
+            segment_log.engine.free(move core)
+            word
+        },
+    }
+}
+
+priv fn describe(core: segment_log.engine.Core, plain_records: bool) -> str needs { std.r#test.Asserts, std.sys.Fs } {
+    let mark = core.published.with { mut p => p.watermark }
+    if plain_records {
+        let batch = segment_log.engine.SealedBatch.new()
+        let read = try segment_log.engine.read_live(core, 0, std.u64.MAX, std.u64.MAX, mut batch)
+        if read is .Err(_) || batch.starts.len() != mark { return "reads fail" }
+        for i in 0..mark {
+            let e = segment_log.codec.entry_at(batch.entries.view_of(), batch.starts[i])
+            if e.revision != i || e.stream != b"s" || !std.slice.eq(e.payload, segment_log.testing.bytes("p$i").view_of()) { return "record $i is another one" }
+        }
+        let head = core.published.with { mut p => try p.heads.get(segment_log.testing.bytes("s")) }
+        if mark > 0 && !(head is .Ok(h) && h.offset == mark - 1 && h.revision == mark - 1) { return "another stream head" }
+    }
+    let epoch = core.machine.with { mut m => if m is .Some(w) { Option<u64>.Some(w.epoch) } else { Option<u64>.None } }
+    if epoch is .Some(n) { "open $mark at $n" } else { "sealed $mark" }
+}
+
+priv fn reader_word(plain_records: bool) -> str needs { std.sys.Fs, std.sys.Random } {
+    match move try LogReader.open("/log") {
+        .Err(e) => error_word(e),
+        .Ok(reader) => {
+            let mark = reader.watermark()
+            let all = try reader.read(0, std.u64.MAX)
+            reader.close()
+            if !(all is .Ok(found) && found.len() == mark) { return "reads fail" }
+            "sealed $mark"
+        },
+    }
+}
+
+/// Opens the case's log, twice, then once more after a power cut.
+priv fn check_case(c: Case) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    segment_log.testing.install("/log", c.files)?
+    let accepts = c.want.starts_with("open") || c.want.starts_with("sealed")
+
+    let reader = reader_word(!c.other_records)
+    let reader_wants = if c.reader != "" { c.reader.clone() } else if c.want.starts_with("open") { "NotSealed" } else { c.want.clone() }
+    std.r#test.assert_msg(reader == reader_wants, "${c.name}: the reader says $reader, not $reader_wants")
+    std.r#test.assert_msg(segment_log.testing.difference(segment_log.testing.files_in("/log")?, c.files) == "", "${c.name}: the reader changed a file")
+
+    let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+    defer std.sync.Shared.release_mutex(move probe)
+    let got = provide { segment_log.testing.ProbedFs(probe.share()) } { open_only(c.options, c.limits, !c.other_records) }
+    std.r#test.assert_msg(got == c.want, "${c.name}: $got, not ${c.want}")
+    let changes = std.sync.Shared.with_mutex(probe) { mut p => p.changes() }
+    let want = if accepts { c.after.clone() } else { c.files.clone() }
+    // Not even a rewrite of the same bytes. The directory is there already.
+    if !accepts { std.r#test.assert_msg(changes == ["make /log"], "${c.name}: a refused open did $changes") }
+    let first = segment_log.testing.difference(segment_log.testing.files_in("/log")?, want)
+    std.r#test.assert_msg(first == "", "${c.name}: $first")
+
+    // The lock is free again, and the answer stays.
+    let again = open_only(c.options, c.limits, !c.other_records)
+    let later = if c.later != "" { c.later.clone() } else { c.want.clone() }
+    std.r#test.assert_msg(again == later, "${c.name}, a second open: $again")
+    let _ = std.sim.Disk.run(.CutCrash { seed: 1 })?
+    let after_cut = segment_log.testing.difference(segment_log.testing.files_in("/log")?, want)
+    std.r#test.assert_msg(after_cut == "", "${c.name}, after a power cut: $after_cut")
+    let last = open_only(c.options, c.limits, !c.other_records)
+    std.r#test.assert_msg(last == later, "${c.name}, an open after a power cut: $last")
+}
+
+priv const OLDER: u16 = segment_log.codec.FORMAT_VERSION - 1
+
+/// A segment of the groups of 2, then 1 records.
+priv fn two_groups(epoch: u64, is_keyed: bool) -> segment_log.testing.Draft {
+    let d = segment_log.testing.draft(0, 1)
+    d.group(epoch, 2, is_keyed)
+    d.group(epoch, 1, is_keyed)
+    d
+}
+
+priv fn header_only(base: u64, epoch: u64) -> segment_log.testing.File { segment_log.testing.draft(base, epoch).whole() }
+
+/// `d` with `tail` after it.
+priv fn followed(d: segment_log.testing.Draft, tail: [u8]) -> segment_log.testing.File {
+    let bytes = d.bytes()
+    bytes.append_cloned(std.slice.to_vec(tail))
+    segment_log.testing.File { base: d.base, bytes: move bytes }
+}
+
+/// A valid group of this log at offset `at`.
+priv fn lone_group(log: u8, epoch: u64, at: u64) -> Vec<u8> {
+    let d = segment_log.testing.draft_of(log, segment_log.codec.FORMAT_VERSION, at, epoch)
+    d.group(epoch, 1, false)
+    std.slice.to_vec(d.file.view_range(segment_log.codec.HEADER_LEN, d.file.len()))
+}
+
+// RECOVERY-FIXTURES.tail, RECOVERY-FIXTURES.kind, OPEN-DAMAGE-FOLLOWED.tail, FORMAT-RULES.hdrepoch,
+// OPEN-TORN-LAST-GROUP-NO-CLOSE, COUNTER-EXHAUSTION.invalid
+test "an invalid tail is cut, unless a later group proves that it was durable" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let kept = segment_log.testing.draft(0, 1)
+        kept.group(2, 2, false)
+        let end = kept.file.len()
+        let tails: Vec<(str, Vec<u8>)> = []
+        tails.push(("zeros", Vec.filled(600, 0u8)))
+        tails.push(("one byte", [1u8]))
+        let long: Vec<u8> = Vec.filled(8, 0u8)
+        long[1] = 0x27
+        tails.push(("a length past the end", move long))
+        let bad = lone_group(7, 2, 2)
+        bad[4] ^= 1
+        tails.push(("a bad CRC", move bad))
+        tails.push(("a lower epoch", lone_group(7, 1, 2)))
+        tails.push(("another offset", lone_group(7, 2, 3)))
+        tails.push(("another log's group", lone_group(9, 2, 2)))
+        let highest = lone_group(7, std.u64.MAX, 2)
+        highest[30] ^= 1
+        tails.push(("a bad group at the highest epoch", move highest))
+        let log = segment_log.codec.LogId.new([7; 16])
+        let seal = std.bytes.Bytes.new()
+        segment_log.codec.encode_seal(log, 2, 2, mut seal)
+        tails.push(("a seal frame", seal.into_vec()))
+        let locator = std.bytes.Bytes.new()
+        segment_log.codec.encode_locator(log, 2, 2, 64, mut locator)
+        tails.push(("a locator", locator.into_vec()))
+        let footer = std.bytes.Bytes.new()
+        segment_log.codec.encode_footer(log, 2, 2, .None, [], mut footer)?
+        tails.push(("a footer", footer.into_vec()))
+        // Bodies of a frame header only, with a right checksum.
+        for kind in [segment_log.codec.KIND_KEY_FILTER, segment_log.codec.KIND_KEY_INDEX, 9u8] {
+            let odd = segment_log.testing.draft(2, 2)
+            odd.close(2)
+            let at = segment_log.codec.HEADER_LEN
+            odd.file.set(at + segment_log.codec.ENVELOPE_LEN, kind)
+            odd.rechecksum(at)
+            tails.push(("a frame of kind $kind", std.slice.to_vec(odd.file.view_range(at, odd.file.len()))))
+        }
+        for (name, tail) in tails {
+            check_case(case_of(name, [followed(kept, tail)], "open 2 at 3", [kept.whole()]))?
+            let proven = tail.clone()
+            proven.append_cloned(lone_group(7, 3, 2))
+            check_case(refused("$name, then a group", [followed(kept, proven)], "Corrupt 0:$end"))?
+            // A close frame proves as much, if records came before it. One at the next offset follows none.
+            for (after, want) in [(3u64, "Corrupt 0:$end"), (2, "open 2 at 3")] {
+                let closed = segment_log.testing.draft(after, 3)
+                closed.close(3)
+                let shut = tail.clone()
+                shut.append_cloned(std.slice.to_vec(closed.file.view_range(segment_log.codec.HEADER_LEN, closed.file.len())))
+                check_case(case_of("$name, then a close frame at $after", [followed(kept, shut)], want, [kept.whole()]))?
+            }
+        }
+        // Below the header's epoch, with no group before it.
+        let low = segment_log.testing.draft(0, 5)
+        let first = low.whole()
+        low.group(4, 1, false)
+        check_case(case_of("a group below the header's epoch", [low.whole()], "open 0 at 6", [move first]))?
+    }
+}
+
+/// A log of one segment that rolled at offset 2, with keyed records or without.
+priv fn rolled(epoch: u64, is_keyed: bool) -> segment_log.testing.Draft {
+    let d = segment_log.testing.draft(0, epoch)
+    d.group(epoch, 2, is_keyed)
+    let _ = d.roll(epoch)
+    d
+}
+
+/// The first segment of a log that `Random.Fixed` names.
+priv fn fresh_log() -> segment_log.testing.File needs { std.sys.Random } fails { std.os.Errno } {
+    let id: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16)?
+    for i in 0..16u64 { id[i] = random[i] }
+    let out = std.bytes.Bytes.new()
+    segment_log.codec.encode_header(segment_log.codec.Header { version: segment_log.codec.FORMAT_VERSION, log_id: id, base_offset: 0, epoch: 1 }, mut out)
+    segment_log.testing.File { base: 0, bytes: out.into_vec() }
+}
+
+priv fn file_of(base: u64, move bytes: Vec<u8>) -> segment_log.testing.File { segment_log.testing.File { base, bytes: move bytes } }
+
+// RECOVERY-FIXTURES.header, RECOVERY-FIXTURES.newhdr, RECOVERY.version, OPEN-LAYOUT.tornnewest,
+// OPEN-LAYOUT.notnewest
+test "a torn header is removed only from the newest segment, and any other bad header is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for len in [0u64, 1, 63, 64] {
+            let c = case_of("a new log's header of $len zeros", [file_of(0, Vec.filled(len, 0u8))], "open 0 at 1", [fresh_log()?])
+            c.later = "open 0 at 2"
+            check_case(c)?
+        }
+        let first = rolled(1, false)
+        let bad_crc = segment_log.testing.draft(2, 1)
+        bad_crc.flip(60)
+        for (name, torn) in [("empty", Vec.filled(0, 0u8)), ("one byte", [0u8]), ("63 zeros", Vec.filled(63, 0u8)), ("64 zeros", Vec.filled(64, 0u8)), ("a bad CRC", bad_crc.bytes())] {
+            let c = case_of("a torn successor, $name", [first.whole(), file_of(2, torn.clone())], "open 2 at 2", [first.whole(), header_only(2, 2)])
+            c.later = "open 2 at 3"
+            check_case(c)?
+        }
+        // The file is longer than a header, or something follows it.
+        let long = bad_crc.bytes()
+        long.push(0)
+        check_case(refused("a longer newest file", [first.whole(), file_of(2, move long)], "Corrupt 2:0"))?
+        for len in [0u64, 63, 64] {
+            check_case(refused("an older header of $len zeros", [file_of(0, Vec.filled(len, 0u8)), header_only(1, 1)], "Corrupt 0:0"))?
+        }
+        for (name, at, value, extra, want) in [
+            ("a bad CRC", 60u64, 0xffu8, 17u64, "Corrupt 0:0"),
+            ("a bad magic", 0, 0xff, 17, "Corrupt 0:0"),
+            ("version 0", 4, 0, 0, "UnsupportedVersion 0"),
+            ("version 0 and more", 4, 0, 17, "UnsupportedVersion 0"),
+            ("version 5", 4, 5, 0, "UnsupportedVersion 5"),
+        ] {
+            let d = segment_log.testing.draft(0, 1)
+            d.file.set(at, value)
+            // The versions have a right CRC.
+            if at == 4 { d.file.put_u32_le(60, std.hash.crc32c(d.file.view_range(0, 60))) }
+            for _ in 0..extra { d.push([0]) }
+            check_case(refused(name, [d.whole()], want))?
+        }
+        let elsewhere = segment_log.testing.draft(1, 1)
+        elsewhere.push([0, 0, 0])
+        check_case(refused("another name", [file_of(0, elsewhere.bytes())], "Corrupt 0:0"))?
+    }
+}
+
+// OPEN-LAYOUT.multi, OPEN-LAYOUT.gap, OPEN-LAYOUT.logid, OPEN-LAYOUT.summarygap, FORMAT-MIXED.back
+test "segments that do not follow one another are refused, and only the newest is cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let first = two_groups(1, false)
+        let _ = first.roll(1)
+        let second = segment_log.testing.draft(3, 1)
+        second.group(2, 1, false)
+        let _ = second.roll(2)
+        let third = segment_log.testing.draft(4, 2)
+        third.group(2, 2, false)
+        let kept = third.whole()
+        let torn = lone_group(7, 2, 6)
+        check_case(case_of("three segments", [first.whole(), second.whole(), followed(third, torn[0..torn.len() / 2])], "open 6 at 3", [first.whole(), second.whole(), move kept]))?
+
+        let two = rolled(1, false)
+        let last = segment_log.testing.draft(2, 1)
+        last.group(1, 1, false)
+        let _ = last.roll(1)
+        let gaps: Vec<(str, Vec<segment_log.testing.File>, str)> = [
+            ("a hole", [two.whole(), header_only(5, 1)], "Gap 5"),
+            ("an overlap", [two.whole(), header_only(1, 1)], "Gap 1"),
+            ("no first segment", [last.whole()], "Gap 2"),
+            ("no middle segment", [two.whole(), header_only(3, 1)], "Gap 3"),
+        ]
+        for (name, files, want) in gaps { check_case(refused(name, files.clone(), want))? }
+        // The footer or the locator names another next offset.
+        for number in [2u64, 3] {
+            let odd = segment_log.testing.draft(0, 1)
+            odd.group(1, 2, false)
+            let at = odd.roll(1)
+            odd.file.put_u64_le(at[number] + 20, 3)
+            odd.rechecksum(at[number])
+            check_case(refused("frame $number names another offset", [odd.whole(), last.whole(), header_only(3, 1)], "Gap 2"))?
+        }
+
+        let foreign = segment_log.testing.draft_of(9, segment_log.codec.FORMAT_VERSION, 2, 1)
+        let foreign_header = foreign.whole()
+        foreign.group(1, 1, false)
+        let foreign_groups = foreign.whole()
+        let _ = foreign.roll(1)
+        let mixed: Vec<(str, Vec<segment_log.testing.File>)> = [
+            ("a foreign header", [two.whole(), move foreign_header]),
+            ("a foreign newest segment", [two.whole(), move foreign_groups]),
+            ("a foreign rolled segment", [two.whole(), foreign.whole()]),
+            ("a foreign segment between", [two.whole(), foreign.whole(), header_only(3, 1)]),
+        ]
+        for (name, files) in mixed { check_case(refused(name, files.clone(), "LogIdMismatch 2"))? }
+
+        let older = segment_log.testing.draft_of(7, OLDER, 2, 1)
+        check_case(refused("an older version, newest", [two.whole(), older.whole()], "Corrupt 2:0"))?
+        older.group(1, 1, false)
+        let _ = older.roll(1)
+        check_case(refused("an older version between", [two.whole(), older.whole(), header_only(3, 1)], "Corrupt 2:0"))?
+    }
+}
+
+/// The groups of a segment of one keyed and one plain group, without a closing run.
+priv fn mixed_groups() -> segment_log.testing.Draft {
+    let d = segment_log.testing.draft(0, 1)
+    d.group(1, 2, true)
+    d.group(1, 1, false)
+    d
+}
+
+// RECOVERY-FIXTURES.nolocator, OPEN-TORN-RUN-LATER-FRAME, ORACLE-6.badgroup, ORACLE-6.disagree,
+// RECOVERY-FIXTURES.successor, RECOVERY-FIXTURES.sealdisagree, SEAL-BADGROUP, COUNTER-EXHAUSTION.kept
+test "a newest segment that ends in a closing run keeps it if it is whole, and a bad one is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let groups = mixed_groups()
+        let end = groups.file.len()
+        let whole = mixed_groups()
+        let at = whole.roll(3)
+        let length = whole.file.len()
+        // The next segment is made as the roll would have. The epoch is above the run's.
+        let c = case_of("a whole run", [whole.whole()], "open 3 at 4", [whole.whole(), header_only(3, 4)])
+        c.later = "open 3 at 5"
+        check_case(c)?
+        // Any part of it is cut: its flush never returned.
+        for (name, len) in [("the filter", at[1]), ("the key frames", at[2]), ("no locator", at[3]), ("half a locator", at[3] + 20), ("half a filter", at[0] + 9), ("half an index", at[1] + 4100)] {
+            check_case(case_of("a run cut after $name", [whole.upto(len)], "open 3 at 2", [groups.whole()]))?
+        }
+        // A power cut kept its end and lost a part. Later closing frames prove nothing.
+        for (name, lost, until) in [("the filter", at[0], at[1]), ("an index page", at[1] + 32, at[1] + 32 + 4096), ("the footer", at[2], at[3])] {
+            let d = mixed_groups()
+            let _ = d.roll(3)
+            for i in lost..until { d.file.set(i, 0) }
+            check_case(case_of("a run without $name", [d.whole()], "open 3 at 2", [groups.whole()]))?
+        }
+        // Behind a whole footer and locator, a bad group is damage.
+        for n in 0..2u64 {
+            let d = mixed_groups()
+            let _ = d.roll(1)
+            d.flip(d.groups[n] + 40)
+            check_case(refused("a bad group $n before a run", [d.whole()], "Corrupt 0:${groups.groups[n]}"))?
+            let s = two_groups(1, false)
+            let _ = s.seal(1)
+            s.flip(s.groups[n] + 40)
+            check_case(refused("a bad group $n before a seal", [s.whole()], "Corrupt 0:${s.groups[n]}"))?
+        }
+        // Every frame is valid, but the run is not the one of these groups.
+        let extra = mixed_groups()
+        extra.tails.insert(segment_log.testing.bytes("t"), segment_log.engine.Tail { revision: 0, offset: 2, position: 64 })
+        let _ = extra.roll(1)
+        check_case(refused("a run with another stream", [extra.whole()], "Corrupt 0:$end"))?
+        let fewer = mixed_groups()
+        let _ = try fewer.keys.pop()
+        let _ = fewer.roll(1)
+        check_case(refused("a run without a key", [fewer.whole()], "Corrupt 0:$end"))?
+        let wrong = two_groups(1, false)
+        let wrong_at = wrong.file.len()
+        wrong.tails.insert(segment_log.testing.bytes("s"), segment_log.engine.Tail { revision: 9, offset: 2, position: wrong.groups[1] })
+        let _ = wrong.seal(1)
+        check_case(refused("a seal with another revision", [wrong.whole()], "Corrupt 0:$wrong_at"))?
+        // The highest epoch leaves none for a writer.
+        let last = mixed_groups()
+        let _ = last.roll(std.u64.MAX)
+        let c = refused("a run at the highest epoch", [last.whole()], "Exhausted")
+        c.reader = "NotSealed"
+        check_case(c)?
+        assert length > end
+    }
+}
+
+/// A closing run of a segment whose one keyed group is at offset 64, as it would stand at `at`.
+priv fn run_at(log: segment_log.codec.LogId, at: u64, next: u64) -> Vec<u8> {
+    let tails: std.SecureMap<Vec<u8>, segment_log.engine.Tail> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([7; 16]))
+    tails.insert(b"s", segment_log.engine.Tail { revision: 0, offset: next - 1, position: 64 })
+    let keys = [segment_log.codec.KeyEntry { hash: log.key_hash(b"k"), position: 64, record: 0 }]
+    let run = segment_log.engine.roll_run(log, 0, 1, next, at, tails, mut keys)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(run.key_frames.view_of())
+    out.push_bytes(run.footer.view_of())
+    out.push_bytes(run.locator.view_of())
+    out.into_vec()
+}
+
+// RECOVERY-FIXTURES.lookalike, RECOVERY-FIXTURES.foreign, OPEN-TORN-LOOKALIKE-COPY, REPAIR-LOOKALIKE.open
+test "a payload that looks like the end of a segment, or like a group, is only a payload" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let own = segment_log.codec.LogId.new([7; 16])
+        // The payload of a group's only record starts after the frame's header, the entry's and the stream.
+        let before_payload = segment_log.codec.ENVELOPE_LEN + segment_log.codec.GROUP_HEADER_LEN + segment_log.codec.ENTRY_HEADER_LEN + 1
+        let d = segment_log.testing.draft(0, 1)
+        d.group_of(1, 0, [run_at(own, segment_log.codec.HEADER_LEN + before_payload, 1)], false)
+        let c = case_of("a payload that is a whole run", [d.whole()], "open 1 at 2", [d.whole()])
+        c.other_records = true
+        check_case(c)?
+
+        // A power cut lost a page of the last group and kept the run in its payload.
+        for (name, log, refuses) in [("the log's own run", own, true), ("another log's run", segment_log.codec.LogId.new([9; 16]), false)] {
+            let t = segment_log.testing.draft(0, 1)
+            t.group(1, 1, false)
+            let kept = t.whole()
+            let start = t.file.len()
+            let payload: Vec<u8> = Vec.filled(3 * 4096, 0x70u8)
+            payload.append_move(run_at(log, start + before_payload + payload.len(), 2))
+            t.group_of(1, 0, [move payload], false)
+            for i in 4096..8192u64 { t.file.set(i, 0) }
+            check_case(if refuses { refused(name, [t.whole()], "Corrupt 0:$start") } else { case_of(name, [t.whole()], "open 1 at 2", [move kept]) })?
+        }
+
+        // A torn group holds a copy of the group before it, whose offset is too low to prove anything.
+        let t = segment_log.testing.draft(0, 1)
+        t.group(1, 2, false)
+        let kept = t.whole()
+        let copy = std.slice.to_vec(t.file.view_range(segment_log.codec.HEADER_LEN, t.file.len()))
+        t.group_of(1, 0, [move copy], false)
+        check_case(case_of("a copy of a group in a torn one", [t.upto(t.file.len() - 1)], "open 2 at 2", [move kept]))?
+    }
+}
+
+// RECOVERY-FIXTURES.badfilter, RECOVERY-FIXTURES.padding, ORACLE-13.lowest, OPEN-LAYOUT.badsummary
+test "a bad summary or key filter in a segment with a successor is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let second = segment_log.testing.draft(3, 2)
+        second.group(2, 1, false)
+        let _ = second.roll(2)
+        let good = mixed_groups()
+        let at = good.roll(2)
+        let filter = at[0]
+        let footer = at[2]
+        let locator = at[3]
+        // Which frame gets which value where. A frame's epoch is at 12, its offset at 20, and the
+        // position that a footer or a locator names at 32.
+        for (name, frame, field, value, position) in [
+            ("a locator that names the filter", locator, 32u64, filter, filter),
+            ("a locator that names no frame", locator, 32, 1, locator),
+            ("a footer that names no filter", footer, 32, 0, footer),
+            ("a footer that names the inside of the filter", footer, 32, filter + 8, filter + 8),
+            ("a footer of a lower epoch", footer, 12, 1, footer),
+            ("a locator of a lower epoch", locator, 12, 1, locator),
+        ] {
+            let d = segment_log.testing.draft(0, 2)
+            d.group(2, 2, true)
+            d.group(2, 1, false)
+            let _ = d.roll(2)
+            d.file.put_u64_le(frame + field, value)
+            d.rechecksum(frame)
+            let c = refused(name, [d.whole(), second.whole(), header_only(4, 2)], "Corrupt 0:$position")
+            // A reader loads no key filter.
+            if field == 32 && value == filter + 8 { c.reader = "NotSealed" }
+            check_case(c)?
+        }
+        for (name, bad, position) in [("a flipped locator", locator + 30, locator), ("a flipped footer", footer + 30, footer)] {
+            let d = mixed_groups()
+            let _ = d.roll(2)
+            d.flip(bad)
+            check_case(refused(name, [d.whole(), second.whole(), header_only(4, 2)], "Corrupt 0:$position"))?
+        }
+        check_case(refused("no locator", [good.upto(locator), second.whole(), header_only(4, 2)], "Corrupt 0:${locator - 40}"))?
+
+        // Two bad filters: the lowest segment is named. A changed file would show here, because the newest
+        // segment has a torn tail and the second-newest no closing run.
+        let one = mixed_groups()
+        let _ = one.roll(2)
+        one.flip(filter + 40)
+        let two = segment_log.testing.draft(3, 2)
+        two.group(2, 1, true)
+        let two_at = two.roll(2)
+        two.flip(two_at[0] + 40)
+        let three = segment_log.testing.draft(4, 2)
+        three.group(2, 1, false)
+        let newest = segment_log.testing.draft(5, 2)
+        newest.group(2, 1, false)
+        newest.push([1, 2, 3])
+        let c = refused("two bad filters", [one.whole(), two.whole(), three.whole(), newest.whole()], "Corrupt 0:$filter")
+        c.reader = "NotSealed"
+        check_case(c)?
+        let c = refused("the second filter is bad", [good.whole(), two.whole(), three.whole(), newest.whole()], "Corrupt 3:${two_at[0]}")
+        c.reader = "NotSealed"
+        check_case(c)?
+
+        // A filter with the padding of another place: the index pages do not start on a page.
+        let shifted = mixed_groups()
+        let start = shifted.file.len()
+        let run = segment_log.engine.roll_run(shifted.log, 0, 2, 3, start + 1, shifted.tails, mut shifted.keys)
+        shifted.push(run.key_frames.view_of())
+        let fit = segment_log.engine.roll_run(shifted.log, 0, 2, 3, start, shifted.tails, mut shifted.keys)
+        let footer_at = shifted.file.len()
+        shifted.push(fit.footer.view_of())
+        segment_log.codec.encode_locator(shifted.log, 2, 3, footer_at, mut shifted.file)
+        let c = refused("a filter with other padding", [shifted.whole(), header_only(3, 2)], "Corrupt 0:$start")
+        c.reader = "NotSealed"
+        check_case(c)?
+    }
+}
+
+// OPEN-LAYOUT.trailing, OPEN-DAMAGE-SECOND-NEWEST, REPAIR-PENDING-RUN.open
+test "the second-newest segment gets the closing run of its groups, unless it is damaged" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let groups = mixed_groups()
+        // The run gets the epoch of the segment's last frame, as the sealer would have written it.
+        let whole = mixed_groups()
+        let at = whole.roll(1)
+        let newest = segment_log.testing.draft(3, 1)
+        let empty = newest.whole()
+        newest.group(1, 1, false)
+        for (has_group, last, mark) in [(false, empty.clone(), 3u64), (true, newest.whole(), 4)] {
+            let want = "open $mark at 2"
+            for (name, older) in [
+                ("no run", groups.whole()),
+                ("half a filter", whole.upto(at[0] + 20)),
+                ("key frames only", whole.upto(at[2])),
+                ("no locator", whole.upto(at[3])),
+                ("half a locator", whole.upto(whole.file.len() - 1)),
+            ] { check_case(case_of("$name, group after it: $has_group", [older.clone(), last.clone()], want, [whole.whole(), last.clone()]))? }
+            check_case(case_of("a whole run, group after it: $has_group", [whole.whole(), last.clone()], want, [whole.whole(), last.clone()]))?
+        }
+        let trailing = mixed_groups()
+        let _ = trailing.roll(1)
+        for _ in 0..33 { trailing.push([0]) }
+        check_case(case_of("zeros after the run", [trailing.whole(), empty.clone()], "open 3 at 2", [whole.whole(), empty.clone()]))?
+        // The newest segment is torn too.
+        check_case(case_of("no run and a torn tail", [groups.whole(), followed(newest, [9, 9, 9])], "open 4 at 2", [whole.whole(), newest.whole()]))?
+
+        // Every group of it was acknowledged before the roll, so it is never cut inside them.
+        let bad = mixed_groups()
+        bad.flip(bad.groups[0] + 40)
+        check_case(refused("a bad group with one after it", [bad.whole(), empty.clone()], "Corrupt 0:${bad.groups[0]}"))?
+        let short = mixed_groups()
+        short.flip(short.groups[1] + 40)
+        check_case(refused("a bad last group", [short.whole(), empty.clone()], "Gap 3"))?
+    }
+}
+
+// OPEN-DAMAGE-FOLLOWED, OPEN-DAMAGE-FOLLOWED.reader, OPEN-DAMAGE-LAST-GROUP-AFTER-CLOSE,
+// OPEN-TORN-LAST-GROUP-NO-CLOSE, DROP-CLOSE-FRAME.empty
+test "damage before a later group or a close frame is refused, and a torn last group is cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        for closed in [false, true] {
+            for bad in 0..3u64 {
+                let d = segment_log.testing.draft(0, 1)
+                for _ in 0..3 { d.group(1, 1, true) }
+                if closed { d.close(1) }
+                d.flip(d.groups[bad] + 40)
+                let name = "group $bad is bad, closed: $closed"
+                check_case(if closed || bad < 2 { refused(name, [d.whole()], "Corrupt 0:${d.groups[bad]}") } else { case_of(name, [d.whole()], "open 2 at 2", [d.upto(d.groups[2])]) })?
+            }
+        }
+        // A close frame is a tail like any other: one that is torn is cut, and a whole one stays.
+        let d = two_groups(1, false)
+        let end = d.file.len()
+        d.close(1)
+        check_case(case_of("a close frame", [d.whole()], "open 3 at 2", [d.whole()]))?
+        check_case(case_of("a torn close frame", [d.upto(d.file.len() - 1)], "open 3 at 2", [d.upto(end)]))?
+        // An older writer went on after it.
+        d.group(2, 1, false)
+        check_case(case_of("a group after a close frame", [d.whole()], "open 4 at 3", [d.whole()]))?
+        let empty = segment_log.testing.draft(0, 1)
+        empty.close(1)
+        check_case(case_of("a close frame alone", [empty.whole()], "open 0 at 2", [empty.whole()]))?
+    }
+}
+
+// OPEN-DAMAGE-RANDOM
+test "one flipped bit before a close frame never costs a record" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let rng = std.rand.seeded(seed)
+        for n in 0..12u64 {
+            let d = segment_log.testing.draft(0, 1)
+            for _ in 0..2 + rng.below(6) { d.group(1, 1 + rng.below(9), true) }
+            let end = d.file.len()
+            d.close(1)
+            // Half of the time in the last group, which only the close frame proves.
+            let from = if n % 2 == 0 { segment_log.codec.HEADER_LEN } else { d.groups[d.groups.len() - 1] }
+            let at = from + rng.below(end - from)
+            d.file.set(at, d.file.view_of()[at] ^ (1u8 << rng.below(8).to_u8()))
+            let hit: u64 = 0
+            for g in d.groups { if g <= at { hit = g } }
+            check_case(refused("byte $at", [d.whole()], "Corrupt 0:$hit"))?
+        }
+    }
+}
+
+// COUNTER-EXHAUSTION.header, COUNTER-EXHAUSTION.kept, COUNTER-EXHAUSTION.last, COUNTER-EXHAUSTION.sealed,
+// RECOVERY-FIXTURES.epoch
+test "the writer's epoch is one above every epoch in the log, and a log without one is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let highest = std.u64.MAX
+        let header = segment_log.testing.draft(0, highest)
+        let c = refused("a header at the highest epoch", [header.whole()], "Exhausted")
+        c.reader = "NotSealed"
+        check_case(c)?
+        let kept = segment_log.testing.draft(0, 1)
+        kept.group(highest, 1, false)
+        let torn = followed(kept, [1, 2, 3])
+        let c = refused("a group at the highest epoch", [torn], "Exhausted")
+        c.reader = "NotSealed"
+        check_case(c)?
+        // The epoch before it is still a writer's.
+        let last = segment_log.testing.draft(0, highest - 1)
+        check_case(case_of("one below the highest epoch", [last.whole()], "open 0 at $highest", [last.whole()]))?
+        let _ = kept.seal(highest)
+        check_case(case_of("a sealed log at the highest epoch", [kept.whole()], "sealed 1", [kept.whole()]))?
+
+        // An older segment's epochs count too, and a frame below them ends the log.
+        let first = segment_log.testing.draft(0, 3)
+        first.group(3, 2, false)
+        let _ = first.roll(3)
+        let stale = segment_log.testing.draft(2, 1)
+        let stale_header = stale.whole()
+        check_case(case_of("a header below the last epoch", [first.whole(), stale.whole()], "open 2 at 4", [first.whole(), stale.whole()]))?
+        stale.group(2, 1, false)
+        check_case(case_of("a group below the last epoch", [first.whole(), stale.whole()], "open 2 at 4", [first.whole(), move stale_header]))?
+        let at = stale.roll(2)
+        check_case(refused("a run below the last epoch", [first.whole(), stale.whole(), header_only(3, 3)], "Corrupt 2:${at[2]}"))?
+        // No open reads the groups of a segment with a successor.
+        let hidden = segment_log.testing.draft(2, 1)
+        hidden.group(2, 1, false)
+        let _ = hidden.roll(3)
+        let c = case_of("a stale group before a good run", [first.whole(), hidden.whole(), header_only(3, 3)], "open 3 at 4", [first.whole(), hidden.whole(), header_only(3, 3)])
+        c.other_records = true
+        check_case(c)?
+    }
+}
+
+// FORMAT-MIXED.upgrade, FORMAT-MIXED.headeronly
+test "a segment of the older format is closed in it, and an empty one becomes one of this format" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let fresh = segment_log.testing.draft_of(7, OLDER, 0, 1)
+        check_case(case_of("a header", [fresh.whole()], "open 0 at 2", [header_only(0, 1)]))?
+        for is_keyed in [false, true] {
+            let d = segment_log.testing.draft_of(7, OLDER, 0, 1)
+            d.group(1, 2, is_keyed)
+            let groups = d.whole()
+            let torn = followed(d, [1, 2, 3])
+            let _ = d.roll(2)
+            for (name, before) in [("groups", groups), ("groups and a torn tail", torn)] {
+                let c = case_of("$name, keyed: $is_keyed", [before.clone()], "open 2 at 2", [d.whole(), header_only(2, 2)])
+                c.later = "open 2 at 3"
+                check_case(c)?
+            }
+            // It rolled already.
+            let old = segment_log.testing.draft_of(7, OLDER, 0, 1)
+            old.group(1, 2, is_keyed)
+            let _ = old.roll(1)
+            let c = case_of("a rolled segment, keyed: $is_keyed", [old.whole()], "open 2 at 2", [old.whole(), header_only(2, 2)])
+            c.later = "open 2 at 3"
+            check_case(c)?
+            let newest = segment_log.testing.draft_of(7, OLDER, 2, 1)
+            check_case(case_of("an empty successor, keyed: $is_keyed", [old.whole(), newest.whole()], "open 2 at 2", [old.whole(), header_only(2, 1)]))?
+            // A close frame is no frame of the older format. It ends the segment, and proves nothing there.
+            let shut = segment_log.testing.draft_of(7, OLDER, 0, 1)
+            shut.group(1, 2, is_keyed)
+            shut.close(1)
+            let c = case_of("a close frame, keyed: $is_keyed", [shut.whole()], "open 2 at 2", [d.whole(), header_only(2, 2)])
+            c.later = "open 2 at 3"
+            check_case(c)?
+        }
+    }
+}
+
+// SEALED-OPEN, RECOVERY-FIXTURES.nolocator (a seal's), SEAL-LOSTFRAME, SEAL-NOTLAST, READER.notsealed
+test "a sealed log opens without a writer, and one whose seal is torn opens with one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let first = rolled(1, true)
+        let newest = segment_log.testing.draft(2, 1)
+        newest.group(1, 2, false)
+        let groups = newest.whole()
+        let at = newest.seal(2)
+        check_case(case_of("a sealed log", [first.whole(), newest.whole()], "sealed 4", [first.whole(), newest.whole()]))?
+        // It loads no key filter.
+        let bad = segment_log.testing.draft(0, 1)
+        bad.group(1, 2, true)
+        let filter = bad.roll(1)[0]
+        bad.flip(filter + 40)
+        let c = case_of("a sealed log with a bad key filter", [bad.whole(), newest.whole()], "sealed 4", [bad.whole(), newest.whole()])
+        c.other_records = true
+        check_case(c)?
+        for (name, len) in [("a footer", at[1]), ("a footer and a seal", at[2]), ("half a locator", at[2] + 20), ("half a footer", at[0] + 20)] {
+            check_case(case_of("only $name", [first.whole(), newest.upto(len)], "open 4 at 2", [first.whole(), groups.clone()]))?
+        }
+        for (name, lost, until) in [("the footer", at[0], at[1]), ("the seal frame", at[1], at[2])] {
+            let d = segment_log.testing.draft(2, 1)
+            d.group(1, 2, false)
+            let _ = d.seal(2)
+            for i in lost..until { d.file.set(i, 0) }
+            check_case(case_of("without $name", [first.whole(), d.whole()], "open 4 at 2", [first.whole(), groups.clone()]))?
+        }
+        let empty = segment_log.testing.draft(0, 1)
+        let _ = empty.seal(1)
+        check_case(case_of("a sealed log without records", [empty.whole()], "sealed 0", [empty.whole()]))?
+        // A seal first finishes the closing run before it.
+        let open_run = segment_log.testing.draft(0, 1)
+        open_run.group(1, 2, true)
+        check_case(refused("a seal after a missing run", [open_run.whole(), newest.whole()], "Corrupt 0:${open_run.file.len()}"))?
+        // A sealed segment has no successor.
+        let early = segment_log.testing.draft(0, 1)
+        early.group(1, 2, false)
+        let early_at = early.seal(1)
+        check_case(refused("a seal before a successor", [early.whole(), header_only(2, 1)], "Corrupt 0:${early_at[0]}"))?
+    }
+}
+
+// RECOVERY-FIXTURES.limits
+test "a segment at the writer's limits opens, and one group past them is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        // Each record has a stream and a key of its own, and three of them fill either limit.
+        let footer = segment_log.engine.Limits { log_filter: .Off, footer_body: segment_log.codec.FOOTER_HEADER_LEN + 3 * (segment_log.codec.FOOTER_ENTRY_LEN + 1) }
+        let keys = segment_log.engine.Limits { log_filter: .Off, keyed_records: 3 }
+        for (which, limits) in [("streams", footer), ("keys", keys)] {
+            for count in [3u64, 4] {
+                for ending in ["groups", "a seal", "a run", "a successor", "the older format"] {
+                    let d = segment_log.testing.draft_of(7, if ending == "the older format" { OLDER } else { segment_log.codec.FORMAT_VERSION }, 0, 1)
+                    let last: u64 = 0
+                    for i in 0..count {
+                        last = d.file.len()
+                        let name = segment_log.testing.bytes("$i")
+                        let entry = segment_log.codec.Entry { stream: name.view_of(), key: .Some(name.view_of()), payload: b"", revision: 0 }
+                        segment_log.codec.encode_group(d.log, 1, i, 0, [entry], mut d.file)?
+                        d.tails.insert(name.clone(), segment_log.engine.Tail { revision: 0, offset: i, position: last })
+                        d.keys.push(segment_log.codec.KeyEntry { hash: d.log.key_hash(name), position: last.to_u32(), record: 0 })
+                        d.next = i + 1
+                    }
+                    if ending == "a seal" { let _ = d.seal(1) }
+                    if ending == "a run" { let _ = d.roll(1) }
+                    let name = "$count $which, then $ending"
+                    let all: Vec<segment_log.testing.File> = [d.whole()]
+                    if ending == "a successor" { all.push(header_only(count, 1)) }
+                    let _ = std.sim.Disk.run(.Reset)?
+                    segment_log.testing.install("/log", all)?
+                    let got = open_only(Options {}, limits, false)
+                    let want = if count == 4 { "Corrupt 0:$last" } else if ending == "a seal" { "sealed 3" } else { "open 3 at 2" }
+                    std.r#test.assert_msg(got == want, "$name: $got, not $want")
+                    if count == 4 { std.r#test.assert_msg(segment_log.testing.difference(segment_log.testing.files_in("/log")?, all) == "", "$name: changed") }
+                }
+            }
+        }
+    }
+}
+
+/// Segments of two keyed records each, at offsets 0, 2 and 4, all rolled, and a newest one with one
+/// record at offset 6. The rolled ones have their frames at the same places.
+priv struct Four {
+    oldest: segment_log.testing.Draft
+    middle: segment_log.testing.Draft
+    second: segment_log.testing.Draft
+    newest: segment_log.testing.Draft
+    /// Where the filter, the index, the footer and the locator of a rolled segment start.
+    at: [u64; 4]
+}
+
+priv fn four() -> Four {
+    let oldest = rolled(1, true)
+    let middle = segment_log.testing.draft(2, 1)
+    middle.group(1, 2, true)
+    let at = middle.roll(1)
+    let second = segment_log.testing.draft(4, 1)
+    second.group(1, 2, true)
+    let _ = second.roll(1)
+    let newest = segment_log.testing.draft(6, 1)
+    newest.group(1, 1, true)
+    Four { oldest: move oldest, middle: move middle, second: move second, newest: move newest, at }
+}
+
+priv fn files_of(f: Four) -> Vec<segment_log.testing.File> { [f.oldest.whole(), f.middle.whole(), f.second.whole(), f.newest.whole()] }
+
+/// The second-newest is the newest: a roll that died before it made the next segment.
+priv fn three_of(f: Four) -> Vec<segment_log.testing.File> { [f.oldest.whole(), f.middle.whole(), f.second.whole()] }
+
+priv fn empty_newest(f: Four) -> Vec<segment_log.testing.File> { [f.oldest.whole(), f.middle.whole(), f.second.whole(), header_only(6, 1)] }
+
+/// The frame at `frame` with `value` at byte `field`, under a right checksum.
+priv fn changed(mut d: segment_log.testing.Draft, frame: u64, field: u64, value: u64) {
+    d.file.put_u64_le(frame + field, value)
+    d.rechecksum(frame)
+}
+
+// Logs with right checksums and wrong fields, which no crash makes. Each needs one check of recovery
+// alone, and gets Rust's answer. A footer's filter position is at byte 32, and its first stream's
+// last offset and position are at 52 and 60. A locator's footer position is at 32, a frame's epoch
+// at 12 and its offset at 20.
+test "a wrong field under a right checksum gets the answer that Rust gives" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let at = four().at
+        let filter = at[0]
+        let index = at[1]
+        let footer = at[2]
+        let locator = at[3]
+        let rows: Vec<(str, Vec<segment_log.testing.File>, str)> = []
+        rows.push(("nothing is wrong", files_of(four()), "open 7 at 2"))
+        rows.push(("nothing is wrong, and no successor", three_of(four()), "open 6 at 2"))
+
+        for (name, field, value) in [
+            ("a stream's last offset below the base", 52u64, 1u64),
+            ("a stream's last offset at the next base", 52, 4),
+            ("a stream's last position in the header", 60, 63),
+            ("a stream's last position at the filter", 60, filter),
+            // The same place whichever check fails, so it is the footer's.
+            ("a filter position past the footer", 32, locator),
+        ] {
+            let f = four()
+            changed(mut f.middle, footer, field, value)
+            rows.push((name.clone(), files_of(f), "Corrupt 2:$footer"))
+        }
+
+        let short = four()
+        changed(mut short.middle, locator, 32, locator - 1)
+        rows.push(("a footer shorter than a footer can be", files_of(short), "Corrupt 2:$locator"))
+
+        // Of two faults the one that recovery checks first is reported.
+        let two = four()
+        changed(mut two.middle, footer, 20, 5)
+        changed(mut two.middle, footer, 52, 9)
+        rows.push(("a footer with another next offset and a last offset outside", files_of(two), "Gap 4"))
+        let falling = segment_log.testing.draft(2, 7)
+        falling.group(7, 2, true)
+        assert falling.roll(7) == at
+        changed(mut falling, footer, 12, 5)
+        changed(mut falling, locator, 12, 4)
+        let around = four()
+        rows.push(("a footer's and a locator's epoch each below the one before", [around.oldest.whole(), falling.whole(), around.second.whole(), around.newest.whole()], "Corrupt 2:$footer"))
+        let strange = four()
+        strange.middle.flip(8)
+        strange.middle.file.put_u32_le(60, std.hash.crc32c(strange.middle.file.view_range(0, 60)))
+        rows.push(("another log's id", files_of(strange), "LogIdMismatch 2"))
+        strange.second.flip(61)
+        rows.push(("another log's id before a bad header", files_of(strange), "Corrupt 4:0"))
+
+        // The filter starts where a group must be.
+        let groupless = segment_log.testing.draft(2, 1)
+        groupless.next = 4
+        let ends = groupless.roll(1)
+        assert ends[0] == segment_log.codec.HEADER_LEN
+        let others = four()
+        rows.push(("a closing run right after the header", [others.oldest.whole(), groupless.whole(), others.second.whole(), others.newest.whole()], "Corrupt 2:${ends[2]}"))
+
+        let next = four()
+        changed(mut next.middle, filter, 20, 5)
+        rows.push(("a key filter with another next offset", files_of(next), "Corrupt 2:$filter"))
+
+        let gone = four()
+        let bytes = std.slice.to_vec(gone.middle.file.view_range(0, index))
+        bytes.append_cloned(std.slice.to_vec(gone.middle.file.view_range(footer, locator)))
+        let moved = std.bytes.Bytes.new()
+        segment_log.codec.encode_locator(gone.middle.log, 1, 4, index, mut moved)
+        bytes.append_move(moved.into_vec())
+        rows.push(("a segment without its key index", [gone.oldest.whole(), file_of(2, move bytes), gone.second.whole(), gone.newest.whole()], "Corrupt 2:$filter"))
+
+        // No run, and groups above the newest header's epoch: the writer of that header built none.
+        let above = segment_log.testing.draft(4, 1)
+        above.group(7, 2, true)
+        let length = above.file.len()
+        let high = four()
+        rows.push(("groups above the newest epoch and no closing run", [high.oldest.whole(), high.middle.whole(), above.whole(), header_only(6, 1)], "Corrupt 4:${length - 40}"))
+
+        let later = four()
+        changed(mut later.second, locator, 12, 7)
+        rows.push(("a locator of a higher epoch", empty_newest(later), "open 6 at 8"))
+
+        // The newest group is then the one that the footer before names.
+        let bare = four()
+        let summary = std.bytes.Bytes.new()
+        let encoded = try segment_log.codec.encode_footer(bare.second.log, 1, 6, .Some(filter), [], mut summary)
+        assert encoded.is_ok()
+        segment_log.codec.encode_locator(bare.second.log, 1, 6, footer, mut summary)
+        let no_streams = std.slice.to_vec(bare.second.file.view_range(0, footer))
+        no_streams.append_move(summary.into_vec())
+        rows.push(("a footer that names no stream", [bare.oldest.whole(), bare.middle.whole(), file_of(4, move no_streams), header_only(6, 1)], "open 6 at 2"))
+
+        // The reads check a group's epoch against the lowest that the segment may have.
+        let low = segment_log.testing.draft(0, 1)
+        low.group(0, 2, true)
+        let _ = low.roll(1)
+        let rest = four()
+        rows.push(("an older segment with a group below its epoch", [low.whole(), rest.middle.whole(), rest.second.whole(), rest.newest.whole()], "reads fail"))
+
+        // In the newest segment a run that is not the one of its filter is cut.
+        let other = four()
+        changed(mut other.second, footer, 32, filter - 8)
+        rows.push(("a footer that names another filter", three_of(other), "open 6 at 2"))
+        let counted = four()
+        assert std.bytes.load_u32_le(counted.second.file.view_of(), index + 28) == 2
+        counted.second.file.put_u32_le(index + 28, 3)
+        counted.second.rechecksum(index)
+        rows.push(("an index that counts another number of keys", three_of(counted), "open 6 at 2"))
+
+        // A seal counts only where its locator ends the file.
+        let sealed = two_groups(1, false)
+        let _ = sealed.seal(1)
+        sealed.push([0])
+        rows.push(("a byte after a seal", [sealed.whole()], "open 3 at 2"))
+
+        // Format 3 has close frames that prove nothing.
+        let v3 = segment_log.testing.draft_of(7, OLDER, 0, 1)
+        v3.group(1, 2, true)
+        v3.push(Vec.filled(9, 0xffu8).view_of())
+        segment_log.codec.encode_close(v3.log, 1, 4, mut v3.file)
+        rows.push(("a later close frame behind garbage in format 3", [v3.whole()], "open 2 at 2"))
+
+        let wrong: Vec<str> = []
+        for (name, files, want) in rows {
+            std.sys.Fs.remove_tree("/log")?
+            segment_log.testing.install("/log", files)?
+            // Where a footer names no stream, the head of `s` is an older one.
+            let got = open_only(Options {}, segment_log.engine.Limits { log_filter: .Off }, name != "a footer that names no stream")
+            if got != want { wrong.push("$name: $got, not $want") }
+        }
+        std.r#test.assert_msg(wrong.len() == 0, "$wrong")
+    }
+}

@@ -1,0 +1,139 @@
+/// What a caller sees around a group's one flush, and when the log is left (rust:
+/// acceptance/durability.rs, delivery.rs, drop.rs, revisions.rs, durable_keys.rs, pending_keys.rs).
+namespace segment_log
+
+priv fn answer_word(r: Result<Committed, CommitError>) -> str {
+    match r {
+        .Ok(c) => if c.deduplicated { "matched ${c.records[0].offset}" } else { "at ${c.records[0].offset}" },
+        .Err(e) => match e {
+            .Indeterminate => "indeterminate",
+            .Poisoned => "poisoned",
+            .WrongRevision { index, actual } => match actual { .Some(a) => "wrong $index at $a", .None => "wrong $index at none" },
+            .KeyConflict { index } => "conflict $index",
+            .PartialRetry => "partial",
+            .Exhausted => "exhausted",
+        },
+    }
+}
+
+/// The answers that are already out, as `token: answer` in token order.
+priv fn polled(inbox: Completions) -> Vec<str> {
+    let done: Vec<Completion> = []
+    while inbox.poll(mut done) > 0 {}
+    let words: Vec<str> = []
+    for d in done { words.push("${d.token}: ${answer_word(d.result)}") }
+    words.sort()
+    words
+}
+
+/// Waits for every answer, as `token: answer` in token order.
+priv fn drained(inbox: Completions) -> Vec<str> fails { std.tasks.Cancelled } {
+    let done: Vec<Completion> = []
+    while inbox.wait(mut done)? > 0 {}
+    let words: Vec<str> = []
+    for d in done { words.push("${d.token}: ${answer_word(d.result)}") }
+    words.sort()
+    words
+}
+
+priv const LONG: Options = Options { linger: std.time.Duration { ns: 60_000_000_000 } }
+
+// ORACLE-8.invisible, READ-BOUNDED.live, READ-BOUNDED.head, READ-BOUNDED.empty, GROUP-FORMATION.one
+test "nothing of a group shows before its one flush succeeds" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log =>
+                segment_log.testing.forget(gate)
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let inbox = Completions.new()
+                defer inbox.close()
+                queue_all(log, inbox, 0, [[plain("s", "1")]])?
+                assert segment_log.testing.await_held(gate)
+                assert polled(inbox).len() == 0
+                assert log.read(0, 100)?.len() == 0 && log.watermark() == 0 && log.stream_head(b"s") is .None
+                segment_log.testing.release(gate)
+                assert drained(inbox)? == ["0: at 0"]
+                assert log.watermark() == 1 && log.stream_head(b"s") == Option<StreamHead>.Some(StreamHead { revision: 0, offset: 0 })
+                assert segment_log.testing.calls_of(gate, "write", ".seg") == 1 && segment_log.testing.calls_of(gate, "sync", ".seg") == 1
+
+                // And with a durable record in front of it.
+                segment_log.testing.hold(gate, "sync", ".seg")
+                queue_all(log, inbox, 1, [[after(0, plain("s", "2")), plain("t", "3")]])?
+                assert segment_log.testing.await_held(gate)
+                let seen = log.read(0, 100)?
+                assert seen.len() == 1 && seen[0].payload == b"1"
+                assert log.read(1, 100)?.len() == 0 && log.read(0, 0)?.len() == 0
+                assert log.watermark() == 1 && log.stream_head(b"t") is .None
+                assert log.stream_head(b"s") == Option<StreamHead>.Some(StreamHead { revision: 0, offset: 0 })
+                segment_log.testing.release(gate)
+                assert drained(inbox)? == ["1: at 1"]
+                assert log.read(1, 100)?.len() == 2 && log.read(1, 1)?.len() == 1 && log.read(3, 100)?.len() == 0
+                assert log.stream_head(b"t") == Option<StreamHead>.Some(StreamHead { revision: 0, offset: 2 })
+            }?
+        }
+    }
+}
+
+// ANSWER-TIMING, ANSWER-TIMING.fixed, REV-EXPECTED.pending
+test "a refusal and a retry are answered before their group's flush, and a later failure leaves them" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for fails in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", NOW) { log =>
+                    let inbox = Completions.new()
+                    defer inbox.close()
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    queue_all(log, inbox, 0, [[under("k", "s", "1")]])?
+                    assert segment_log.testing.await_held(gate)
+                    // These wait in the queue, and so make one group.
+                    queue_all(log, inbox, 1, [
+                        [plain("new", "2")],
+                        [under("k", "s", "other")],
+                        [under("k", "s", "1"), plain("fresh", "")],
+                        [plain("new", "")],
+                        [under("k", "s", "1")],
+                        [after(5, plain("s", ""))],
+                    ])?
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    segment_log.testing.release(gate)
+                    assert segment_log.testing.await_held(gate)
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    // The stream "new" has a revision only in the group that waits for its flush.
+                    let early = polled(inbox)
+                    assert early == ["0: at 0", "2: conflict 0", "3: partial", "4: wrong 0 at 0", "5: matched 0", "6: wrong 0 at 0"]
+                    assert log.stream_head(b"new") is .None && log.watermark() == 1
+                    if fails { segment_log.testing.release_failed(gate) } else { segment_log.testing.release(gate) }
+                    assert drained(inbox)? == [if fails { "1: indeterminate" } else { "1: at 1" }]
+                    assert log.watermark() == if fails { 1 } else { 2 }
+                    assert log.stream_head(b"new").is_some() == !fails && log.stream_head(b"fresh") is .None
+                }?
+            }
+        }
+    }
+}
+
+// ANSWER-TIMING, GROUP-FORMATION.noop
+test "a group of refusals and retries waits for no linger and writes and flushes nothing" {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", LONG) { log =>
+                assert appended(send(log, [under("k", "s", "1")])?, [position(0, 0)])
+                segment_log.testing.forget(gate)
+                let began = std.sys.Clock.now()
+                assert matched(send(log, [under("k", "s", "1")])?, [position(0, 0)])
+                assert answer_word(send(log, [plain("s", "x")])?) == "wrong 0 at 0"
+                assert answer_word(send(log, [under("k", "s", "other")])?) == "conflict 0"
+                assert answer_word(send(log, [under("k", "s", "1"), plain("t", "x")])?) == "partial"
+                assert std.sys.Clock.now() - began < 1_000_000_000
+                assert segment_log.testing.calls_of(gate, "write", "") == 0 && segment_log.testing.calls_of(gate, "sync", "") == 0
+            }?
+        }
+    }
+}

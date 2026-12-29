@@ -1,0 +1,182 @@
+/// `scoped` in a scope that is cancelled: every accepted submit still gets its answer.
+///
+/// The native tests race a caller with the writer that the cancellation wakes. The VM switches tasks
+/// at too few points to meet that race.
+namespace segment_log
+
+priv const AT_ONCE: Options = Options { linger: std.time.Duration { ns: 0 } }
+
+/// Takes a different time in each round, up to some microseconds.
+priv fn spin_for(round: u64) {
+    let spin: u64 = 0
+    while spin < (round % 400) * 8 { spin += std.num.max(1, std.hash.mix64(spin) % 2) }
+}
+
+/// Appends just after the cancellation. Returns the rounds in which the submit was accepted, and those
+/// in which it was then committed.
+priv fn append_after_cancel(rounds: u64) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OpenError } {
+    let accepted: u64 = 0
+    let committed: u64 = 0
+    for round in 0..rounds {
+        let inbox = Completions.new()
+        defer inbox.close()
+        scope {
+            let token = std.tasks.scope_token()
+            SegmentLog.scoped("/log$round", AT_ONCE) { log =>
+                token.cancel()
+                // The writer's `recv` ends about now.
+                spin_for(round)
+                if (try log.append_to(segment_log.testing.single("s", 0, "x"), inbox, 0)).is_ok() { accepted += 1 }
+            }?
+        }
+        let done: Vec<Completion> = []
+        let _ = inbox.poll(mut done)
+        // Not only answered: a submit that the writer left behind is `Indeterminate`.
+        for d in done { if d.result.is_ok() { committed += 1 } }
+    }
+    (accepted, committed)
+}
+
+@timeout(ms: 100_000)
+test "a cancelled scope commits every accepted submit, natively" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let (accepted, committed) = append_after_cancel(500)?
+        assert accepted > 0 && committed == accepted
+    }
+}
+
+test "a cancelled scope commits every accepted submit, on the VM" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let (accepted, committed) = append_after_cancel(5)?
+        assert accepted > 0 && committed == accepted
+    }
+}
+
+@timeout(ms: 60_000)
+test "a seal in a cancelled scope leaves no accepted submit unanswered" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let accepted: u64 = 0
+        let answered: u64 = 0
+        for round in 0..1000u64 {
+            scope {
+                let token = std.tasks.scope_token()
+                SegmentLog.scoped("/log$round", AT_ONCE) { log =>
+                    token.cancel()
+                    spin_for(round)
+                    let sent: Option<Pending> = try { .Some(log.append(segment_log.testing.single("s", 0, "x"))?) } catch { _ => .None }
+                    // After it the writer has ended, so an answer that is not there never comes.
+                    let _ = try log.seal()
+                    match move sent {
+                        .Some(p) => {
+                            accepted += 1
+                            let answer = p.try_wait()
+                            match move answer { .Ok(_) => { answered += 1 }, .Err(q) => q.release() }
+                        },
+                        .None => {},
+                    }
+                }?
+            }
+        }
+        assert accepted > 0 && answered == accepted
+    }
+}
+
+/// Opens a log in a scope that is already cancelled. Returns whether it took a submit and whether it
+/// answered it.
+priv fn open_cancelled(dir: str) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OpenError } {
+    let accepted = false
+    let answered = false
+    scope {
+        std.tasks.scope_token().cancel()
+        SegmentLog.scoped(dir, AT_ONCE) { log =>
+            let sent: Option<Pending> = try { .Some(log.append(segment_log.testing.single("s", 0, "x"))?) } catch { _ => .None }
+            match move sent {
+                .Some(p) => { accepted = true; let _ = try p.wait(); answered = true },
+                .None => {},
+            }
+        }?
+    }
+    (accepted, answered)
+}
+
+@timeout(ms: 30_000)
+test "a log opens and answers in a scope that is already cancelled, natively" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for i in 0..100u64 {
+            let (accepted, answered) = open_cancelled("/log$i")?
+            assert accepted == answered
+        }
+    }
+}
+
+test "a log opens and answers in a scope that is already cancelled, on the VM" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let (accepted, answered) = open_cancelled("/log")?
+        assert accepted == answered
+    }
+}
+
+/// Queues `n` submits that roll often and cancels halfway. Returns how many were accepted, answered and
+/// committed.
+priv fn cancel_with_queue(dir: str, n: u64) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OpenError } {
+    let accepted: u64 = 0
+    let inbox = Completions.new()
+    defer inbox.close()
+    scope {
+        let token = std.tasks.scope_token()
+        SegmentLog.scoped(dir, Options { group_byte_cap: 60, roll_bytes: 125, queue_capacity: 32, linger: std.time.Duration { ns: 0 } }) { log =>
+            for i in 0..n {
+                if (try log.append_to(segment_log.testing.single("s", i, "p$i"), inbox, i)).is_ok() { accepted += 1 }
+                if i == n / 2 { token.cancel() }
+            }
+        }?
+    }
+    let done: Vec<Completion> = []
+    let answered = inbox.poll(mut done)
+    let committed: u64 = 0
+    for d in done { if d.result.is_ok() { committed += 1 } }
+    (accepted, answered, committed)
+}
+
+@timeout(ms: 60_000)
+test "a scope cancelled while submits wait across rolls answers and commits them, natively" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for i in 0..200u64 {
+            let (accepted, answered, committed) = cancel_with_queue("/log$i", 12)?
+            assert accepted >= 7 && answered == accepted && committed == accepted
+            let found = segment_log.testing.survey("/log$i")?
+            assert found.wrong is .None && !found.pending && found.payloads.len() == committed
+        }
+    }
+}
+
+test "a scope cancelled while submits wait across rolls answers and commits them, on the VM" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let (accepted, answered, committed) = cancel_with_queue("/log", 8)?
+        assert accepted >= 5 && answered == accepted && committed == accepted
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && !found.pending && found.payloads.len() == committed
+    }
+}
+
+test "a queued submit that no writer takes is answered as indeterminate" {
+    provide { segment_log.testing.Machine } {
+        // No writer runs here.
+        let log = new_log(segment_log.engine.prepare("/log", AT_ONCE, segment_log.engine.Limits {}, false)?)
+        let inbox = Completions.new()
+        defer inbox.close()
+        let sent: Option<Pending> = try { .Some(log.append(segment_log.testing.single("s", 0, "x"))?) } catch { _ => .None }
+        let queued = (try log.append_to(segment_log.testing.single("t", 0, "x"), inbox, 7)).is_ok()
+        release_log(move log)
+        let answer: Option<Result<Result<Committed, CommitError>, Pending>> = match move sent { .Some(p) => .Some(p.try_wait()), .None => .None }
+        let told = match move answer {
+            .Some(.Ok(result)) => result == Result.Err(CommitError.Indeterminate),
+            .Some(.Err(p)) => { p.release(); false },
+            .None => false,
+        }
+        assert told && queued
+        let done: Vec<Completion> = []
+        assert inbox.poll(mut done) == 1 && done[0].token == 7 && done[0].result == Result.Err(CommitError.Indeterminate)
+        assert inbox.in_flight() == 0
+    }
+}

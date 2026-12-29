@@ -1,0 +1,161 @@
+/// The writer's files against `testdata/format-v4`, byte for byte (rust: acceptance/format_golden.rs,
+/// `the_writer_writes_format_v4`). The history is the fixture's: three submits and a clean close at
+/// epoch 1, then six submits at epoch 2, then a seal.
+/// Between the two epochs the log is closed and opened again, which changes no byte of it.
+namespace segment_log
+
+/// 2025-11-17T00:00:00Z in milliseconds. Each group's clock is one second after the last one's.
+priv const GOLDEN_CLOCK: u64 = 1_763_337_600_000
+
+/// The log id of format.md's check values: the bytes 0 to 15.
+layer GoldenId: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = []
+        for i in 0..n { out.push(i.to_u8()) }
+        out
+    }
+}
+
+/// A wall clock that moves one second at each look. The writer looks once for each group.
+layer GoldenClock(ms: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (std.sync.Shared.with(ms) { t => t.fetch_add(1000, .AcqRel) } * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv const GOLDEN_OPTIONS: Options = Options { roll_bytes: 300 }
+
+/// Each round appends a keyed record to `orders`, and odd rounds add an unkeyed one to `audit`.
+priv fn golden_submit(round: u64) -> Submit {
+    let order = segment_log.testing.record("orders", round, "order $round")
+    order.key = .Some(segment_log.testing.bytes("order-$round"))
+    if round % 2 == 0 { return Submit { records: [move order] } }
+    Submit { records: [move order, segment_log.testing.record("audit", round / 2, "audit after order $round")] }
+}
+
+/// The segment files of `dir` against those of the fixture `name`: "same", or the first difference.
+priv fn golden_difference(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = std.path.join("testdata/format-v4", name)
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(want)? { names.push(entry.name.clone()) }
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(dir)? { if entry.name.ends_with(".seg") { count += 1 } }
+    if names.len() != 3 || count != 3 { return "$count segments, not 3" }
+    for file in names {
+        let actual = std.sys.Fs.read(std.path.join(dir, file))?
+        let golden = std.sys.Fs.read(std.path.join(want, file))?
+        for i in 0..std.num.min(actual.len(), golden.len()) {
+            if actual[i] != golden[i] { return "$file differs at byte $i" }
+        }
+        if actual.len() != golden.len() { return "$file has ${actual.len()} bytes, not ${golden.len()}" }
+    }
+    "same"
+}
+
+priv fn golden_append(log: SegmentLog, first: u64, end: u64) needs { std.sys.Clock } fails { AppendError, CommitError } {
+    for round in first..end { let _ = log.append(golden_submit(round))?.wait()? }
+}
+
+@timeout(ms: 60_000)
+test "the writer writes the golden format 4 files, before and after the seal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let clock = std.sync.Shared.new(std.sync.Atomic.new(GOLDEN_CLOCK))
+        defer std.sync.Shared.release_with(move clock) { move _ => () }
+        provide { GoldenClock(clock), GoldenId } {
+            SegmentLog.scoped(dir, GOLDEN_OPTIONS) { log => golden_append(log, 0, 3)? }?
+            // 2.5 s behind the last group.
+            std.sync.Shared.with(clock) { t => t.store(GOLDEN_CLOCK + 2000 - 2500, .Release) }
+            SegmentLog.scoped(dir, GOLDEN_OPTIONS) { log =>
+                golden_append(log, 3, 9)?
+                // The last roll's closing run may still be on its way.
+                let tries: u64 = 0
+                while golden_difference(dir, "open")? != "same" && tries < 1000 {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    tries += 1
+                }
+                assert golden_difference(dir, "open")? == "same"
+                let live = log.read(0, 100)?
+                log.seal()?
+                assert golden_difference(dir, "sealed")? == "same"
+                let reader = LogReader.open("testdata/format-v4/sealed")?
+                let golden = try reader.read(0, 100)
+                reader.close()
+                assert live.len() == 13 && live == golden?
+            }?
+            assert golden_difference(dir, "sealed")? == "same"
+        }
+    }
+}
+
+/// Copies a fixture to `to`, which must not exist.
+priv fn copy_fixture(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? { std.sys.Fs.write(std.path.join(to, entry.name), std.sys.Fs.read(std.path.join(from, entry.name))?)? }
+}
+
+/// Every record of the fixture's nine submits.
+priv fn has_golden_records(log: SegmentLog) -> bool needs { std.sys.Fs } fails { ReadError } {
+    let want: Vec<NewRecord> = []
+    for round in 0..9u64 { want.append_cloned(golden_submit(round).records) }
+    let all = log.read(0, want.len())?
+    if all.len() != 13 || want.len() != 13 || log.watermark() < 13 { return false }
+    for i in 0..13u64 {
+        let revision = match want[i].expected { .Empty => 0u64, .At(r) => r + 1 }
+        if all[i].offset != i || all[i].stream != want[i].stream || all[i].revision != revision || all[i].key != want[i].key || all[i].payload != want[i].payload { return false }
+    }
+    true
+}
+
+// FORMAT-GOLDEN.writable, FORMAT-MIXED.upgrade, ORACLE-1.real
+@timeout(ms: 60_000)
+test "the golden open logs of versions 3 and 4 open for writing, and go on in version 4" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (version, segments) in [(3u64, 4u64), (4, 3)] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = root.join("log")?
+            copy_fixture("testdata/format-v$version/open", dir)?
+            let before = segment_log.testing.files_in(dir)?
+            for session in 0..3u64 {
+                SegmentLog.scoped(dir, Options {}) { log =>
+                    assert has_golden_records(log)? && log.watermark() == 13 + session
+                    for i in 0..13u64 {
+                        let r: view Record = log.read(i, 1)?[0]
+                        if r.key is .None { continue }
+                        let retry = NewRecord { stream: r.stream.clone(), expected: .Empty, key: r.key.clone(), payload: r.payload.clone() }
+                        assert matched(send(log, [retry.clone()])?, [position(i, r.revision)])
+                        retry.payload = segment_log.testing.bytes("another payload")
+                        assert send(log, [retry])? == Result.Err(.KeyConflict { index: 0 })
+                    }
+                    let next = golden_submit(8).records[0].clone()
+                    next.key = .Some(segment_log.testing.bytes("later-$session"))
+                    next.expected = .At(8 + session)
+                    assert appended(send(log, [next])?, [position(13 + session, 9 + session)])
+                }?
+            }
+            let found = segment_log.testing.survey(dir)?
+            assert found.wrong is .None && !found.pending && found.payloads.len() == 16
+            assert found.segments.len() == segments
+            // Version 3 has no close frame, so the version 3 segments must not get one, and the groups of this
+            // writer go into a segment of its own version.
+            for s in found.segments {
+                assert s.version.to_u64() == (if s.base == 13 { 4 } else { version })
+                if s.version == 3 { assert s.closes == 0 && s.rolled }
+            }
+            // Nothing that was there has changed: the last segment only grew.
+            let after = segment_log.testing.files_in(dir)?
+            for i in 0..before.len() {
+                assert after[i].base == before[i].base && std.slice.eq(after[i].bytes[0..before[i].bytes.len()], before[i].bytes.view_of())
+            }
+            SegmentLog.scoped(dir, Options {}) { log => log.seal()? }?
+            let reader = LogReader.open(dir)?
+            let count = reader.watermark()
+            reader.close()
+            assert count == 16
+        }
+    }
+}

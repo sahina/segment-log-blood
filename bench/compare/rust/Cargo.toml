@@ -1,0 +1,10 @@
+[package]
+name = "segment-log-compare-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+segment-log-core = { git = "https://github.com/ironflowx/segment-log", rev = "907d0ac84686ceabce20443b82030f94aa82cfa7" }
+
+[workspace]

@@ -1,0 +1,5 @@
+Package {
+    name: "segment_log_tools"
+    version: "0.1.0"
+    deps: [Dep { name: "segment_log" }]
+}

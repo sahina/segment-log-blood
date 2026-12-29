@@ -1,0 +1,254 @@
+// Every golden file of the Rust repo: decoded to its end, then reproduced byte for byte.
+namespace segment_log.codec
+
+priv const FIRST_CLOCK: u64 = 1763337600000
+
+/// What a walk of one set of three segments saw.
+priv struct Seen {
+    records: u64
+    groups: u64
+    closes: u64
+    footers: u64
+    seals: u64
+    locators: u64
+    filters: u64
+    keys: u64
+    times: Vec<u64>
+}
+
+priv fn check_log_id() -> LogId {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        bytes[i] = i.to_u8()
+    }
+    LogId.new(bytes)
+}
+
+/// Reads one group's records, both ways, and collects its keys and stream tails.
+priv fn check_group(log: LogId, frame: [u8], g: Group, position: u64, mut keys: Vec<KeyEntry>, mut tails: Vec<Tail>) {
+    let at: u64 = 0
+    let index: u64 = 0
+    while at < g.records.len() {
+        let here = record_position(at)
+        let e = next_entry(g.records, mut at)
+        let again = entry_at(frame, here)
+        assert std.bytes.eq(again.stream, e.stream) && std.bytes.eq(again.payload, e.payload) && again.revision == e.revision
+        if e.key is .Some(k) {
+            keys.push(KeyEntry { hash: log.key_hash(k), position: position.to_u32(), record: index.to_u32() })
+        }
+        note_tail(mut tails, e.stream, e.revision, g.base_offset + index, position)
+        index += 1
+    }
+    assert index == g.count
+}
+
+/// An owned footer entry, built from the groups alone.
+priv struct Tail {
+    stream: Vec<u8>
+    revision: u64
+    offset: u64
+    position: u64
+}
+
+/// Keeps `tails` sorted by stream id, one per stream.
+priv fn note_tail(mut tails: Vec<Tail>, stream: [u8], revision: u64, offset: u64, position: u64) {
+    let tail = Tail { stream: stream.to_vec(), revision, offset, position }
+    let at: u64 = 0
+    while at < tails.len() && std.bytes.cmp(tails[at].stream, stream) is .Less {
+        at += 1
+    }
+    if at < tails.len() && std.bytes.eq(tails[at].stream, stream) {
+        tails[at] = tail
+    } else {
+        tails.insert(at, move tail) catch { std.NotFound {} => assert false }
+    }
+}
+
+priv fn check_footer(footer: Footer, tails: Vec<Tail>) {
+    assert footer.count == tails.len()
+    let at: u64 = 0
+    for want in tails {
+        let got = next_tail(footer.streams, mut at)
+        assert std.bytes.eq(got.stream, want.stream)
+        assert got.last_revision == want.revision && got.last_offset == want.offset && got.last_position == want.position
+    }
+    assert at == footer.streams.len()
+}
+
+/// Every key put in the segment is in the filter and is found through the fences and pages.
+priv fn check_lookup(log: LogId, segment_base: u64, filter: KeyFilter, pages: [u8], keys: Vec<KeyEntry>) fails { Error } {
+    for key in keys {
+        assert filter.may_contain(key.hash)
+        let found = false
+        let range = filter.index_pages(key.hash)
+        for number in range.from..range.to {
+            let at = number * PAGE_SIZE
+            let page = decode_page(log, segment_base, pages[at..at + PAGE_SIZE], number, filter.count(), filter.fence(number))?
+            for i in page.lower_bound(key.hash)..page.len() {
+                if page.entry(i) == key { found = true }
+            }
+        }
+        assert found
+    }
+}
+
+/// Decodes one segment to its end and re-encodes each frame into `out` from what was decoded.
+/// The key frames are rebuilt from the groups' keys through the builder, not copied.
+priv fn check_segment(log: LogId, data: [u8], segment_base: u64, version: u16, mut seen: Seen) fails { Error } {
+    let header = decode_header(data[0..HEADER_LEN])?
+    assert header.version == version
+    assert header.base_offset == segment_base
+    assert std.bytes.eq(header.log_id, log.bytes)
+    let out = std.bytes.Bytes.new()
+    encode_header(header, mut out)
+
+    let keys: Vec<KeyEntry> = []
+    let tails: Vec<Tail> = []
+    let next = segment_base
+    let filter_at: Option<u64> = .None
+    let position = HEADER_LEN
+    while position < data.len() {
+        let total = frame_len(data[position..])?
+        let bytes = data[position..position + total]
+        let frame = decode(log, bytes)?
+        assert frame.epoch >= header.epoch
+        match frame.body {
+            .Group(g) => {
+                assert g.base_offset == next
+                check_group(log, bytes, g, position, mut keys, mut tails)
+                let entries: Vec<Entry> = []
+                let at: u64 = 0
+                while at < g.records.len() {
+                    entries.push(next_entry(g.records, mut at))
+                }
+                encode_group(log, g.epoch, g.base_offset, g.append_time, entries, mut out)?
+                next += g.count
+                seen.records += g.count
+                seen.groups += 1
+                seen.times.push(g.append_time - FIRST_CLOCK)
+                position += total
+            }
+            .Footer(footer) => {
+                assert frame.base_offset == next
+                check_footer(footer, tails)
+                // `.None` in the final segment of a sealed log, which has no key frames.
+                assert footer.key_filter_position == filter_at
+                let copies: Vec<StreamTail> = []
+                let at: u64 = 0
+                while at < footer.streams.len() {
+                    copies.push(next_tail(footer.streams, mut at))
+                }
+                encode_footer(log, frame.epoch, frame.base_offset, footer.key_filter_position, copies, mut out)?
+                seen.footers += 1
+                position += total
+            }
+            .Seal => {
+                encode_seal(log, frame.epoch, frame.base_offset, mut out)
+                seen.seals += 1
+                position += total
+            }
+            .Close => {
+                assert version >= CLOSE_VERSION
+                encode_close(log, frame.epoch, frame.base_offset, mut out)
+                seen.closes += 1
+                position += total
+            }
+            .Locator(footer_position) => {
+                assert position + total == data.len()
+                let footer = decode(log, data[footer_position..footer_position + frame_len(data[footer_position..])?])?
+                assert footer.body is .Footer(_)
+                encode_locator(log, frame.epoch, frame.base_offset, footer_position, mut out)
+                seen.locators += 1
+                position += total
+            }
+            .KeyFilter { count, filter, padding } => {
+                assert count == keys.len()
+                assert padding == filter_padding(position, count)
+                let index_at = position + total
+                let index_len = frame_len(data[index_at..])?
+                let index = decode(log, data[index_at..index_at + index_len])?
+                assert index.epoch == frame.epoch && index.base_offset == frame.base_offset
+                let .KeyIndex { count: indexed, pages } = index.body else { assert false; return }
+                assert indexed == count
+                assert (index_at + ENVELOPE_LEN + BODY_HEADER_LEN) % PAGE_SIZE == 0
+                check_lookup(log, segment_base, KeyFilter.load(count, filter), pages, keys)?
+                let built: Vec<KeyEntry> = []
+                for key in keys {
+                    built.push(key)
+                }
+                // Out of order on purpose: the builder sorts.
+                built.reverse()
+                let filter_len = encode_key_frames(log, segment_base, frame.epoch, frame.base_offset, position, mut built.items.slice_mut(0, built.len()), mut out)?
+                assert filter_len == total
+                filter_at = .Some(position)
+                seen.filters += 1
+                seen.keys += count
+                position = index_at + index_len
+            }
+            .KeyIndex { count: _, pages: _ } => {
+                // Only ever right after its key filter, which steps over it.
+                assert false
+                position += total
+            }
+        }
+    }
+    assert position == data.len()
+    assert out.len() == data.len()
+    assert std.bytes.eq(out.view_of(), data)
+}
+
+priv fn check_set(version: u16, dir: str) -> Seen needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let log = check_log_id()
+    let seen = Seen { records: 0, groups: 0, closes: 0, footers: 0, seals: 0, locators: 0, filters: 0, keys: 0, times: [] }
+    let bases: [u64; 3] = [0, 4, 9]
+    for base in bases {
+        let data = std.sys.Fs.read("testdata/format-v$version/$dir/0000000000000000000$base.seg")?
+        check_segment(log, data, base, version, mut seen)?
+    }
+    assert seen.records == 13
+    seen
+}
+
+priv fn check_times(times: Vec<u64>) {
+    let want: [u64; 9] = [0, 1000, 2000, 2000, 2000, 2000, 2500, 3500, 4500]
+    assert times.len() == 9
+    for i in 0..9u64 {
+        assert times[i] == want[i]
+    }
+}
+
+test "golden format v3, open" {
+    provide { std.sys.Host } {
+        let seen = check_set(3, "open")?
+        check_times(seen.times)
+        assert seen.closes == 0 && seen.seals == 0
+        assert seen.footers == 2 && seen.locators == 2 && seen.filters == 2
+    }
+}
+
+test "golden format v3, sealed" {
+    provide { std.sys.Host } {
+        let seen = check_set(3, "sealed")?
+        check_times(seen.times)
+        assert seen.closes == 0 && seen.seals == 1
+        assert seen.footers == 3 && seen.locators == 3 && seen.filters == 2
+    }
+}
+
+test "golden format v4, open" {
+    provide { std.sys.Host } {
+        let seen = check_set(4, "open")?
+        check_times(seen.times)
+        assert seen.closes == 1 && seen.seals == 0
+        assert seen.footers == 2 && seen.locators == 2 && seen.filters == 2
+    }
+}
+
+test "golden format v4, sealed" {
+    provide { std.sys.Host } {
+        let seen = check_set(4, "sealed")?
+        check_times(seen.times)
+        assert seen.closes == 1 && seen.seals == 1
+        assert seen.footers == 3 && seen.locators == 3 && seen.filters == 2
+    }
+}

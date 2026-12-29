@@ -1,0 +1,75 @@
+/// What `close` ends while other handles to the log are still alive.
+///
+/// A `Shared<Core>` lives until its last handle is released, and nobody waits for that. So `close` empties
+/// the core instead: whatever a file or the lock hangs on is closed here, and the handles that are left
+/// reach only memory.
+namespace segment_log.engine
+
+/// The top bit of `ReadGate.word`. The rest counts the reads that are under way.
+priv const SHUT: u64 = 0x8000_0000_0000_0000
+
+/// Lets reads in until `close`, which waits for those that are inside. It never makes one read wait for
+/// another. Submits need none: the queue's own close ends them.
+pub struct ReadGate {
+    priv word: std.sync.Atomic<u64>
+    /// Set once it is shut and nobody is inside.
+    priv empty: std.sync.WaitFlag
+}
+
+pub fn ReadGate.new() -> ReadGate { ReadGate { word: std.sync.Atomic.new(0u64), empty: std.sync.WaitFlag.new() } }
+
+pub fn ReadGate.free(move g: ReadGate) {
+    let ReadGate { word: _, empty } = move g
+    std.sync.WaitFlag.close(move empty)
+}
+
+pub fn ReadGate.is_shut(g: ReadGate) -> bool { g.word.load(.Acquire) & SHUT != 0 }
+
+/// Whether the read may go on. Then it must `leave`.
+pub fn ReadGate.enter(g: ReadGate) -> bool {
+    // The load keeps callers that try again and again after `close` from counting as inside.
+    if g.is_shut() { return false }
+    if g.word.fetch_add(1, .AcqRel) & SHUT == 0 { return true }
+    g.leave()
+    false
+}
+
+pub fn ReadGate.leave(g: ReadGate) {
+    if g.word.fetch_sub(1, .AcqRel) == SHUT | 1 { g.empty.notify_all() }
+}
+
+/// Returns once no read is inside and none can enter.
+priv fn ReadGate.shut(g: ReadGate) {
+    if g.word.fetch_or(SHUT, .AcqRel) & ~SHUT != 0 { await_flag(g.empty) }
+}
+
+/// Closes every file of the log and releases its lock, while handles to it are alive. The writer, the
+/// sealer and the builder must have ended or never started. It waits for reads that are under way, and
+/// for nothing else.
+pub fn shut(core: Core) needs { std.sys.Fs } {
+    stop(core, CLOSING)
+    // The writer leaves nothing in the queue. If it ever did, those submits still get an answer now, and
+    // not when the last handle goes.
+    let out = Outbox.new()
+    loop {
+        let got = core.queue.try_recv()
+        match move got {
+            .Ok(r) => abandon(mut out, move r),
+            .Err(_) => break,
+        }
+    }
+    out.flush()
+    core.reads.shut()
+    // No read can put a file back now.
+    let files = core.source.files.with { mut f => std.mem.replace(mut f, Vec.new_linear<OpenFile>()) }
+    std.Vec.drain_with(move files) { move f: OpenFile => drop_open(.Some(move f)) }
+    let machine = core.machine.with { mut m => std.mem.replace(mut m, Option.None) }
+    match move machine { .Some(m) => Machine.close(move m), .None => {} }
+    // Last, so that whoever takes the lock finds the files closed.
+    release_lock(core)
+}
+
+pub fn release_lock(core: Core) needs { std.sys.Fs } {
+    let held = core.lock.with { mut l => std.mem.replace(mut l, Option.None) }
+    match move held { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}

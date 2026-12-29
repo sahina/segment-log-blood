@@ -1,0 +1,102 @@
+// The byte layout of segment-log's format version 4 (and 3): every structure to bytes and
+// back. Decoding returns views into the input; encoding appends to a caller's `Bytes`.
+namespace segment_log.codec
+
+pub const FORMAT_VERSION: u16 = 4
+/// The oldest format version a build reads.
+pub const MIN_FORMAT_VERSION: u16 = 3
+/// The first format version whose segments may hold a close frame.
+pub const CLOSE_VERSION: u16 = 4
+
+pub const HEADER_LEN: u64 = 64
+pub const ENVELOPE_LEN: u64 = 8
+pub const BODY_HEADER_LEN: u64 = 24
+/// A group body's header: the body header, then the group's append time.
+pub const GROUP_HEADER_LEN: u64 = 32
+pub const FOOTER_HEADER_LEN: u64 = 32
+/// The fixed part of a record entry in a group body.
+pub const ENTRY_HEADER_LEN: u64 = 16
+/// The fixed part of a footer entry.
+pub const FOOTER_ENTRY_LEN: u64 = 28
+/// A whole locator frame.
+pub const LOCATOR_LEN: u64 = 40
+
+pub const FRAME_BODY_LIMIT: u64 = 16777216
+pub const GROUP_BODY_LIMIT: u64 = 8388608
+pub const STREAM_LEN_MAX: u64 = 1024
+pub const KEY_LEN_MAX: u64 = 256
+pub const ROLL_BYTES_LIMIT: u64 = 4194304000
+pub const PAGE_SIZE: u64 = 4096
+pub const PAGE_ENTRIES: u64 = 255
+/// 4,095 pages of 255 entries: the most that a key index frame body holds.
+pub const KEYED_RECORD_LIMIT: u64 = 1044225
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The input ends before the structure does: a short or torn tail, not yet corruption.
+    Incomplete
+    /// A length that the format forbids, or that the structure's own fields disprove.
+    Length
+    Crc
+    Reserved
+    /// An unknown frame kind, or a header without the magic and header length.
+    Kind
+    Count
+    Stream
+    Key
+    Offset
+    Order
+    Fence
+    /// An intact header of a format version this build does not read.
+    Version { found: u16 }
+}
+
+/// A log's id, with what the frame checksums and key hashes derive from it.
+@derive(Copy)
+pub struct LogId {
+    pub bytes: [u8; 16]
+    /// CRC-32C of `bytes`, which every frame and page checksum continues from.
+    priv crc: u32
+    priv k0: u64
+    priv k1: u64
+}
+
+pub fn LogId.new(bytes: [u8; 16]) -> LogId {
+    LogId {
+        bytes,
+        crc: std.hash.crc32c(bytes),
+        k0: std.bytes.load_u64_le(bytes, 0),
+        k1: std.bytes.load_u64_le(bytes, 8),
+    }
+}
+
+/// The CRC that a frame must store: over the log id, the `body_len` bytes and the body.
+/// `frame` is one whole frame, at least `ENVELOPE_LEN` bytes.
+pub fn LogId.frame_crc(log: LogId, frame: [u8]) -> u32 {
+    let len_crc = std.hash.crc32c_from(log.crc, frame[0..4])
+    std.hash.crc32c_from(len_crc, frame[ENVELOPE_LEN..])
+}
+
+/// `frame_crc` of the frame's first `len` bytes, at least `ENVELOPE_LEN`, for a frame that was read.
+/// `crc32c_from` goes on from it with the rest.
+priv fn read_crc(log: LogId, frame: [u8], len: u64) -> u32 {
+    crc32c_word_from(log.crc, std.bytes.load_u32_le(frame, 0), frame[ENVELOPE_LEN..len])
+}
+
+/// SipHash-2-4 of the key bytes, keyed by the log id.
+pub fn LogId.key_hash(log: LogId, key: [u8]) -> u64 {
+    std.crypto.siphash24(log.k0, log.k1, key)
+}
+
+/// A page's CRC starts from the segment's log id, `base_offset` and the page's number, so a page
+/// is valid only at its own place. `page` holds at least the 4,092 bytes before the CRC.
+pub fn LogId.page_crc(log: LogId, segment_base: u64, number: u64, page: [u8]) -> u32 {
+    let seed: [u8; 12] = [0; 12]
+    for i in 0..8u64 {
+        seed[i] = (segment_base >> (8 * i)).to_u8()
+    }
+    for i in 0..4u64 {
+        seed[8 + i] = (number >> (8 * i)).to_u8()
+    }
+    std.hash.crc32c_from(std.hash.crc32c_from(log.crc, seed), page[0..PAGE_CRC_AT])
+}

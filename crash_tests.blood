@@ -1,0 +1,143 @@
+/// "Acknowledged implies it survives a power cut", swept over every write and flush of a run and of
+/// its ending: the close frame of a clean close, or the closing run of `seal`.
+namespace segment_log.crash
+
+/// What a caller keeps of an answer about `payload`, a record of `stream`.
+priv fn acked_as(done: segment_log.Committed, stream: str, keyed: bool, payload: str) -> segment_log.testing.Acked {
+    segment_log.testing.Acked { offset: done.records[0].offset, stream: stream.clone(), revision: done.records[0].revision, keyed, payload: payload.clone() }
+}
+
+@derive(Copy)
+priv struct Outcome {
+    acked: u64
+    /// The cut happened during the run. When it did not, the sweep is past the last edge.
+    cut: bool
+    /// Every acknowledged record is in the file at its offset, whole.
+    holds: bool
+    /// The file is a log that open recovers, and its ending is whole if the run was told so.
+    /// Otherwise the ending may be whole or missing, never something else.
+    ends_well: bool
+    /// The file has a whole ending.
+    ended: bool
+    /// The next open finds the same log, and goes on.
+    reopens: bool
+}
+
+/// One caller: each submit waits for the one before it. It stops at the first refusal.
+priv fn blocking_caller(log: segment_log.SegmentLog, name: str, rounds: u64) -> Vec<segment_log.testing.Acked> needs { std.sys.Clock } {
+    let acked: Vec<segment_log.testing.Acked> = []
+    for i in 0..rounds {
+        let payload = "$name$i"
+        let done = try { log.append(segment_log.testing.single(name, i, payload))?.wait()? } catch {
+            segment_log.AppendError.Poisoned => break,
+            segment_log.CommitError.Indeterminate | segment_log.CommitError.Poisoned => break,
+            _ => { assert false; break },
+        }
+        acked.push(acked_as(done, name, false, payload))
+    }
+    acked
+}
+
+/// Four callers in one task, through an inbox.
+priv fn inbox_caller(log: segment_log.SegmentLog, rounds: u64) -> Vec<segment_log.testing.Acked> needs { std.sys.Clock } {
+    let acked: Vec<segment_log.testing.Acked> = []
+    let inbox = segment_log.Completions.new()
+    defer inbox.close()
+    let sent: u64 = 0
+    while sent < 4 && (try log.append_to(segment_log.testing.single("i$sent", 0, "i$sent"), inbox, sent)).is_ok() { sent += 1 }
+    let done: Vec<segment_log.Completion> = []
+    while (inbox.wait(mut done) ?? 0) > 0 {
+        for d in done {
+            if d.result is .Ok(c) {
+                acked.push(acked_as(c, "i${d.token}", false, "i${d.token}"))
+                let next = d.token + 4
+                if next < 4 * rounds && (try log.append_to(segment_log.testing.single("i$next", 0, "i$next"), inbox, next)).is_ok() { sent += 1 }
+            }
+        }
+        done.clear()
+    }
+    acked
+}
+
+priv fn run_until_cut(seals: bool, at: u64, before: bool, seed: u64) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    // Only a `.Stable` flush makes bytes durable here, and a write can tear inside a sector.
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    let _ = std.sim.Disk.run(.Cut { at, before })?
+    let acked: Vec<segment_log.testing.Acked> = []
+    let sealed = false
+    try {
+        segment_log.SegmentLog.scoped("/log", segment_log.Options {}) { log =>
+            scope {
+                let a = fork { blocking_caller(log, "a", 3) }
+                let b = fork { blocking_caller(log, "b", 2) }
+                let c = fork { inbox_caller(log, 2) }
+                acked.append_move(std.tasks.Task.join_ok(move a))
+                acked.append_move(std.tasks.Task.join_ok(move b))
+                acked.append_move(std.tasks.Task.join_ok(move c))
+            }
+            if seals { sealed = (try log.seal()).is_ok() }
+        }?
+    } catch {
+        // The cut hit `open`: nothing can have been acknowledged.
+        segment_log.OpenError.Io(_) => {},
+        _ => { assert false },
+    }
+    let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let file: Vec<u8> = if std.sys.Fs.exists(segment_log.testing.SEGMENT)? { std.sys.Fs.read(segment_log.testing.SEGMENT)? } else { [] }
+    let scanned = [segment_log.testing.scan(file)]
+    let holds = segment_log.testing.holds_all(scanned, acked)
+    let found: view segment_log.testing.Scan = scanned[0]
+    let ended = if seals { found.sealed } else { found.ends_with_close && found.end == file.len() }
+    // `seal` reports its flush. A close reports nothing, but without a cut it must have flushed.
+    let promised = if seals { sealed } else { !cut }
+    let right_kind = if seals { found.closes == 0 } else { !found.sealed && found.closes == (if found.ends_with_close { 1 } else { 0 }) }
+    // The simulated machine has too little memory to do it for each of a sweep's crashes.
+    let reopens = seed % 4 >= 2 || reopened(segment_log.testing.survey("/log")?, acked, segment_log.Options {})? == ""
+    Outcome { acked: acked.len(), cut, holds, ends_well: !found.refused && right_kind && (ended || !promised), ended, reopens }
+}
+
+/// Cuts the power before and after every write and flush of a run that ends one way.
+@inline
+priv fn sweep(seals: bool, seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError } {
+    let cut_after_an_ack: u64 = 0
+    // Cuts in the ending: every record was acknowledged by then.
+    let whole: u64 = 0
+    let missing: u64 = 0
+    let finished = false
+    for at in 1..100u64 {
+        for before in [true, false] {
+            for crash in 0..4u64 {
+                let o = run_until_cut(seals, at, before, seed * 4 + crash)?
+                assert o.holds
+                assert o.ends_well
+                assert o.reopens
+                if o.cut && o.acked > 0 { cut_after_an_ack += 1 }
+                if o.cut && o.acked == 13 {
+                    if o.ended { whole += 1 } else { missing += 1 }
+                }
+                if !o.cut {
+                    assert o.acked == 13
+                    assert o.ended
+                    finished = true
+                }
+            }
+        }
+        if finished { break }
+    }
+    // Otherwise the sweep stopped early, or no cut ever had an acknowledgment to lose, or none hit
+    // the ending.
+    assert finished
+    assert cut_after_an_ack >= 16
+    assert whole >= 4 && missing >= 4
+}
+
+// ORACLE-1, ORACLE-2, ORACLE-3, ORACLE-9, ORACLE-10, DROP-CLOSE-FRAME.crash, SEAL-CRASH
+test "acknowledged submits and the close frame survive a power cut at every edge" (seed: u64) {
+    provide { segment_log.testing.Machine } { sweep(false, seed)? }
+}
+
+test "acknowledged submits and the seal survive a power cut at every edge" (seed: u64) {
+    provide { segment_log.testing.Machine } { sweep(true, seed)? }
+}

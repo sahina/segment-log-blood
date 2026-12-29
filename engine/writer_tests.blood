@@ -1,0 +1,81 @@
+/// The writer's rules at limits that a whole log cannot reach in a test.
+namespace segment_log.engine
+
+priv fn empty_map<V>() -> std.SecureMap<Vec<u8>, V> { std.SecureMap.with_key(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn one_record(stream: [u8], expected: segment_log.ExpectedRevision, move key: Option<Vec<u8>>) -> segment_log.Submit {
+    segment_log.Submit { records: [segment_log.NewRecord { stream: stream.to_vec(), expected, key: move key, payload: [] }] }
+}
+
+test "a stream at the last revision is exhausted, and a wrong revision there is still wrong" {
+    let heads: std.SecureMap<Vec<u8>, segment_log.StreamHead> = empty_map()
+    let pending: std.SecureMap<Vec<u8>, Tail> = empty_map()
+    heads.insert(b"s", segment_log.StreamHead { revision: std.u64.MAX - 1, offset: 5 })
+    assert (try revisions(one_record(b"s", .At(std.u64.MAX - 1), .None), pending, heads)) == Result.Ok([std.u64.MAX])
+    pending.insert(b"s", Tail { revision: std.u64.MAX, offset: 6, position: 64 })
+    let at_the_end = try revisions(one_record(b"s", .At(std.u64.MAX), .None), pending, heads)
+    assert at_the_end is .Err(.Exhausted)
+    let wrong = try revisions(one_record(b"s", .At(std.u64.MAX - 1), .None), pending, heads)
+    assert wrong is .Err(.WrongRevision { index: 0, actual: .Some(std.u64.MAX) })
+}
+
+test "the append time follows the clock but never goes back" {
+    assert append_time(0, 1_700_000_000_123_999_999) == 1_700_000_000_123
+    assert append_time(1_700_000_000_123, 1_600_000_000_000_000_000) == 1_700_000_000_123
+    assert append_time(9, -1) == 9
+}
+
+/// `fits` for one record when the segment and the group already hold this much. `keyed` counts the
+/// keyed records of both.
+priv fn fits_after(footer_body: u64, footer_growth: u64, keyed: u64, limits: Limits, submit: segment_log.Submit) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = Machine {
+        file: std.sys.Fs.open("/f", .ReadWriteCreate)?
+        active: new_active(0, empty_map())
+        keys: Keys.new(KeyHash { log: segment_log.codec.LogId.new([0; 16]), mask: std.u64.MAX }, KeyMap.new(std.crypto.SipKey.from_bytes([7; 16])), [])
+        log: segment_log.codec.LogId.new([0; 16])
+        epoch: 1
+        append_time: 0
+        pending: empty_map()
+        map_key: std.crypto.SipKey.from_bytes([7; 16])
+        sealing: false
+    }
+    defer Machine.close(move m)
+    m.active.footer_body = footer_body
+    for i in 0..keyed {
+        m.keys.stage(segment_log.Submit { records: [segment_log.NewRecord { stream: b"s", expected: .Empty, key: .Some(number_key(i)), payload: [] }] }, 64, i)
+    }
+    m.active.tails.insert(b"old", Tail { revision: 0, offset: 0, position: 64 })
+    m.pending.insert(b"new", Tail { revision: 0, offset: 1, position: 164 })
+    let draft = Draft { base: 1, size: 0, requests: Vec.new_linear<Request>(), assigned: [], origins: [], footer_growth, waiters: Vec.new_linear<Waiter>() }
+    let result = fits(limits, m, draft, submit)
+    let Draft { base: _, size: _, requests, assigned: _, origins: _, footer_growth: _, waiters } = move draft
+    std.Vec.drain_with(move waiters) { move w: Waiter => let Waiter { request, positions: _ } = move w; refuse(move request) }
+    std.Vec.drain_with(move requests) { move r: Request => refuse(move r) }
+    result
+}
+
+test "a segment takes no stream or key that its closing frames have no room for" {
+    provide { std.sys.MemFs } {
+        let limit = segment_log.codec.FRAME_BODY_LIMIT
+        let full = Limits {}
+        assert full.footer_body == limit && full.keyed_records == segment_log.codec.KEYED_RECORD_LIMIT
+        // A new stream of four bytes takes 32 bytes of footer.
+        let fresh = one_record(b"next", .Empty, .None)
+        assert fits_after(limit - 42, 10, 0, full, fresh)?
+        assert !fits_after(limit - 41, 10, 0, full, fresh)?
+        // Streams that the segment or the group already has take none.
+        assert fits_after(limit, 0, 0, full, one_record(b"old", .At(0), .None))?
+        assert fits_after(limit, 0, 0, full, one_record(b"new", .At(0), .None))?
+        // A stream counts once.
+        let twice = segment_log.Submit { records: [
+            segment_log.NewRecord { stream: b"next", expected: .Empty, payload: [] },
+            segment_log.NewRecord { stream: b"next", expected: .At(0), payload: [] },
+        ] }
+        assert fits_after(limit - 32, 0, 0, full, twice)?
+        let keys: u64 = 40
+        let few = Limits { keyed_records: keys }
+        assert fits_after(100, 0, keys - 1, few, one_record(b"s", .Empty, .Some(b"k")))?
+        assert !fits_after(100, 0, keys, few, one_record(b"s", .Empty, .Some(b"k")))?
+        assert fits_after(100, 0, keys, few, one_record(b"s", .Empty, .None))?
+    }
+}

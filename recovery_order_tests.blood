@@ -1,0 +1,120 @@
+/// The changes that an open makes, in order. A simulated disk cannot show all of them: a rewrite of the
+/// same bytes looks like none, and the disk makes a new directory durable by itself.
+namespace segment_log
+
+/// Opens the log of `files` and gives every change and its order, without the lock's directory.
+priv fn changes_of(files: Vec<segment_log.testing.File>, want: str) -> Vec<str> needs { std.r#test.Asserts, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    segment_log.testing.install("/log", files)?
+    let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+    defer std.sync.Shared.release_mutex(move probe)
+    let got = provide { segment_log.testing.ProbedFs(probe.share()) } { open_only(Options {}, segment_log.engine.Limits { log_filter: .Off }, true) }
+    std.r#test.assert_msg(got == want, "$got, not $want")
+    let all = std.sync.Shared.with_mutex(probe) { mut p => p.changes() }
+    assert all[0] == "make /log"
+    let _ = try all.remove(0)
+    all
+}
+
+// RECOVERY.durable, RECOVERY.rewrite, OPEN-DIR.order: what each flush covers
+test "open changes a log in the order that a crash at any step can follow" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let header = ["write 0 0+64", "sync 0", "sync /log", "sync /"]
+        assert changes_of([header_only(0, 1)], "open 0 at 2")? == header
+
+        // The last frame is written again, and only that one: a group, or the close frame after it.
+        let d = two_groups(1, false)
+        let last = d.groups[1]
+        let end = d.file.len()
+        let again = ["write 0 $last+${end - last}", "sync 0", "sync /log", "sync /"]
+        assert changes_of([d.whole()], "open 3 at 2")? == again
+        let cut = ["cut 0 $end", "write 0 $last+${end - last}", "sync 0", "sync /log", "sync /"]
+        assert changes_of([followed(d, [1, 2, 3])], "open 3 at 2")? == cut
+        d.close(1)
+        assert changes_of([d.whole()], "open 3 at 2")? == ["write 0 $end+32", "sync 0", "sync /log", "sync /"]
+
+        // The second-newest segment is whole and durable before the newest one changes.
+        let older = mixed_groups()
+        let start = older.file.len()
+        let groups = older.whole()
+        let at = older.roll(1)
+        let length = older.file.len()
+        let run: Vec<str> = [
+            "write 0 $start+${at[1] - start}"
+            "write 0 ${at[1]}+${at[2] - at[1]}"
+            "sync 0"
+            "write 0 ${at[2]}+${at[3] - at[2]}"
+            "write 0 ${at[3]}+${length - at[3]}"
+            "sync 0"
+        ]
+        let newest = segment_log.testing.draft(3, 1)
+        newest.group(1, 1, false)
+        let size = newest.file.len()
+        let rest: Vec<str> = ["cut 3 $size", "write 3 64+${size - 64}", "sync 3", "sync /log", "sync /"]
+        let torn = followed(newest, [7])
+        let want: Vec<str> = []
+        want.append_cloned(run)
+        want.append_cloned(rest)
+        let got = changes_of([groups.clone(), torn.clone()], "open 4 at 2")?
+        std.r#test.assert_msg(joined_writes(got) == joined_writes(want), "$got")
+        want.insert(0, "cut 0 $start")?
+        let got = changes_of([older.upto(at[3]), torn.clone()], "open 4 at 2")?
+        std.r#test.assert_msg(joined_writes(got) == joined_writes(want), "$got")
+        // A whole run may not be durable yet, but its key frames are.
+        let flushed: Vec<str> = ["write 0 ${at[2]}+${length - at[2]}", "sync 0"]
+        flushed.append_cloned(rest)
+        assert changes_of([older.whole(), torn.clone()], "open 4 at 2")? == flushed
+
+        // A torn successor goes first. The new one comes after the rolled segment is durable.
+        let roll: Vec<str> = ["write 0 $start+${length - start}", "sync 0", "sync /log", "sync /", "create 3", "write 3 0+64", "sync 3", "sync /log"]
+        assert changes_of([older.whole()], "open 3 at 2")? == roll
+        roll.insert(0, "remove 3")?
+        roll.insert(1, "sync /log")?
+        assert changes_of([older.whole(), segment_log.testing.File { base: 3, bytes: [1, 2] }], "open 3 at 2")? == roll
+
+        // An older format's segment is closed like one that rolls.
+        let v3 = segment_log.testing.draft_of(7, OLDER, 0, 1)
+        v3.group(1, 1, true)
+        let v3_end = v3.file.len()
+        let before = v3.whole()
+        let v3_at = v3.roll(2)
+        let close: Vec<str> = ["write 0 64+${v3_end - 64}", "sync 0", "sync /log", "sync /", "write 0 $v3_end+${v3_at[2] - v3_end}", "sync 0", "write 0 ${v3_at[2]}+${v3.file.len() - v3_at[2]}", "sync 0", "create 1", "write 1 0+64", "sync 1", "sync /log"]
+        let got = changes_of([move before], "open 1 at 2")?
+        std.r#test.assert_msg(joined_writes(got) == close, "$got")
+
+        // A sealed log may be sealed in memory only.
+        let s = two_groups(1, false)
+        let footer = s.seal(1)[0]
+        assert changes_of([s.whole()], "sealed 3")? == ["write 0 $footer+${s.file.len() - footer}", "sync 0", "sync /log", "sync /"]
+
+        // Nothing is there yet.
+        std.sys.Fs.remove_tree("/log")?
+        let created = changes_of([], "open 0 at 1")?
+        assert created == ["sync /", "create 0", "write 0 0+64", "sync 0", "sync /log"]
+    }
+}
+
+/// `changes` with writes that follow one another in one file taken as one.
+priv fn joined_writes(changes: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    let open: Option<(str, u64, u64)> = .None
+    for c in changes {
+        if c.starts_with("write ") {
+            let parts = c.split(" ")
+            let place = parts[2].split("+")
+            let at = std.num.parse_u64(place[0]) ?? 0
+            let len = std.num.parse_u64(place[1]) ?? 0
+            if open is .Some((file, start, end)) && file == parts[1] && end == at {
+                open = .Some((file.clone(), start, end + len))
+                continue
+            }
+            if open is .Some((file, start, end)) { all.push("write $file $start+${end - start}") }
+            open = .Some((parts[1].clone(), at, at + len))
+            continue
+        }
+        if open is .Some((file, start, end)) { all.push("write $file $start+${end - start}") }
+        open = .None
+        all.push(c.clone())
+    }
+    if open is .Some((file, start, end)) { all.push("write $file $start+${end - start}") }
+    all
+}

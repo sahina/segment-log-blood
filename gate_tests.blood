@@ -1,0 +1,165 @@
+/// A file layer that notes the reads, writes and flushes, and holds one back until the test lets it go,
+/// with success or with an I/O error. The held call waits on virtual time, so a test can look at the log
+/// while a flush is in flight.
+namespace segment_log.testing
+
+pub struct Gate {
+    /// Each call as `OP PATH`, where OP is `read`, `write`, `sync` or `syncdir`.
+    pub calls: Vec<str>
+    /// The next call that starts with this and ends with `suffix` is held. "" holds nothing.
+    pub hold_op: str
+    pub suffix: str
+    /// Whether the call for the latest `hold` has arrived.
+    pub held: bool
+    /// Holds are numbered. `caught` is the latest that caught a call, and those in `released` have been
+    /// let go. Those in `failed` end with an error.
+    pub armed: u64
+    pub caught: u64
+    pub released: Vec<u64>
+    pub failed: Vec<u64>
+    /// The open descriptors by number, with their paths.
+    pub open: Vec<(i32, str)>
+}
+
+pub fn new_gate() -> std.sync.Shared<std.sync.Mutex<Gate>> {
+    std.sync.Shared.new_mutex(Gate { calls: [], hold_op: "", suffix: "", held: false, armed: 0, caught: 0, released: [], failed: [], open: [] })
+}
+
+/// Holds the next `op` on a path that ends with `suffix`. A call that is already held stays held
+/// until it is released.
+pub fn hold(gate: std.sync.Shared<std.sync.Mutex<Gate>>, op: str, suffix: str) {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        g.hold_op = op.clone()
+        g.suffix = suffix.clone()
+        g.held = false
+        g.armed += 1
+    }
+}
+
+pub fn is_held(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> bool {
+    std.sync.Shared.with_mutex(gate) { mut g => g.held }
+}
+
+/// Waits until a call is at the gate. Gives up after ten seconds of virtual time.
+pub fn await_held(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> bool needs { std.sys.Clock } {
+    for _ in 0..10_000u64 {
+        if is_held(gate) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Lets the call that was caught last go on.
+pub fn release(gate: std.sync.Shared<std.sync.Mutex<Gate>>) {
+    std.sync.Shared.with_mutex(gate) { mut g => g.released.push(g.caught) }
+}
+
+/// Ends the held call with an I/O error. It does nothing to the file.
+pub fn release_failed(gate: std.sync.Shared<std.sync.Mutex<Gate>>) {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        g.failed.push(g.caught)
+        g.released.push(g.caught)
+    }
+}
+
+/// Lets every held call go on, the earlier ones too.
+pub fn release_all(gate: std.sync.Shared<std.sync.Mutex<Gate>>) {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        for i in 1..=g.armed { g.released.push(i) }
+    }
+}
+
+/// Ends every held call with an I/O error.
+pub fn release_all_failed(gate: std.sync.Shared<std.sync.Mutex<Gate>>) {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        for i in 1..=g.armed {
+            g.failed.push(i)
+            g.released.push(i)
+        }
+    }
+}
+
+/// The calls so far, in order.
+pub fn calls_made(gate: std.sync.Shared<std.sync.Mutex<Gate>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(gate) { mut g => g.calls.clone() }
+}
+
+/// How many calls of `op` on a path that ends with `suffix` were made.
+pub fn calls_of(gate: std.sync.Shared<std.sync.Mutex<Gate>>, op: str, suffix: str) -> u64 {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        let n: u64 = 0
+        for c in g.calls { if c.starts_with("$op ") && c.ends_with(suffix) { n += 1 } }
+        n
+    }
+}
+
+/// Forgets the calls so far.
+pub fn forget(gate: std.sync.Shared<std.sync.Mutex<Gate>>) {
+    std.sync.Shared.with_mutex(gate) { mut g => g.calls.clear() }
+}
+
+priv fn pass(gate: std.sync.Shared<std.sync.Mutex<Gate>>, op: str, path: str) -> bool {
+    let mine = std.sync.Shared.with_mutex(gate) { mut g =>
+        g.calls.push("$op $path")
+        if g.hold_op == op && path.ends_with(g.suffix) {
+            g.hold_op = ""
+            g.held = true
+            g.caught = g.armed
+            g.armed
+        } else { 0u64 }
+    }
+    if mine == 0 { return true }
+    loop {
+        let done = std.sync.Shared.with_mutex(gate) { mut g => g.released.contains(mine) }
+        if done { break }
+        std.tasks.fiber_sleep(100_000)
+    }
+    std.sync.Shared.with_mutex(gate) { mut g => !g.failed.contains(mine) }
+}
+
+priv fn path_of_gate(gate: std.sync.Shared<std.sync.Mutex<Gate>>, fd: i32) -> str {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        let found = "?"
+        for (number, path) in g.open { if number == fd { found = path.clone() } }
+        found
+    }
+}
+
+priv fn gate_error() -> std.sys.IoError { std.sys.IoError { kind: .Other { code: 5 }, path: "gate" } }
+
+priv fn gate_opened(gate: std.sync.Shared<std.sync.Mutex<Gate>>, number: i32, path: str) {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        g.open.retain { o => o.0 != number }
+        g.open.push((number, path.clone()))
+    }
+}
+
+pub layer GateFs(move gate: std.sync.Shared<std.sync.Mutex<Gate>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+        gate_opened(gate, fd.borrow().raw_fd(), path)
+        fd
+    }
+    fn open_mode_os(os: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(os, how, mode)?
+        gate_opened(gate, fd.borrow().raw_fd(), std.text.from_utf8_lossy(os.view_of()))
+        fd
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if !pass(gate, "read", path_of_gate(gate, fd.borrow().raw_fd())) { fail gate_error() }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if !pass(gate, "write", path_of_gate(gate, fd.borrow().raw_fd())) { fail gate_error() }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !pass(gate, "sync", path_of_gate(gate, fd.borrow().raw_fd())) { fail gate_error() }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if !pass(gate, "syncdir", std.text.from_utf8_lossy(dir.view_of())) { fail gate_error() }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}

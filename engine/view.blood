@@ -1,0 +1,146 @@
+/// The durable state that readers see. The writer publishes a group here before it answers.
+namespace segment_log.engine
+
+/// Read states that a log keeps for the next reads. More reads than this at once make buffers anew.
+priv const IDLE_READERS: u64 = 8
+
+/// All of it changes together, under one lock (rust: engine/view.rs, `Published`).
+pub struct Published {
+    /// The offset just past the last durable record.
+    pub watermark: u64
+    /// Keyed SipHash: stream ids can come from untrusted clients.
+    pub heads: std.SecureMap<Vec<u8>, segment_log.StreamHead>
+    /// The rolled segments, oldest first. A segment's number is its index, before and after it rolls.
+    pub sealed: Vec<ReadSegment>
+    /// The segment that takes new groups, up to its last durable one.
+    pub newest: ReadSegment
+    /// Every group of `newest`.
+    pub groups: Vec<GroupStart>
+    /// The size of each of them. A close frame can follow a group, so the next group's place does not
+    /// give it.
+    pub sizes: Vec<GroupSize>
+}
+
+@derive(Copy)
+pub struct GroupSize {
+    /// The frame's bytes.
+    pub length: u32
+    /// Its records.
+    pub count: u32
+}
+
+/// A durable group of the newest segment.
+@derive(Copy)
+pub struct GroupSpan {
+    pub base: u64
+    pub length: u64
+    pub count: u64
+}
+
+/// The group whose frame starts at `position`.
+pub fn group_at_position(p: Published, position: u64) -> Option<GroupSpan> {
+    let low: u64 = 0
+    let high = p.groups.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if p.groups[middle].position < position { low = middle + 1 } else { high = middle }
+    }
+    if low == p.groups.len() || p.groups[low].position != position { return .None }
+    .Some(GroupSpan { base: p.groups[low].base, length: p.sizes[low].length.to_u64(), count: p.sizes[low].count.to_u64() })
+}
+
+/// A segment with no group yet. `epoch` is the lowest that a group here may carry.
+pub fn empty_segment(base: u64, epoch: u64) -> ReadSegment {
+    ReadSegment { base, next: base, groups_end: segment_log.codec.HEADER_LEN, epoch_low: epoch, epoch_high: epoch, closes: true }
+}
+
+/// Adds the group at `position`, which ends at `groups_end` in the file and at `watermark` in the
+/// log. `group` has the last record of each of its streams.
+pub fn publish(mut p: Published, group: std.SecureMap<Vec<u8>, Tail>, position: u64, groups_end: u64, watermark: u64) {
+    for i in 0..group.len() {
+        let tail = group.values_view()[i]
+        put(mut p.heads, group.keys_view()[i], segment_log.StreamHead { revision: tail.revision, offset: tail.offset })
+    }
+    publish_group(mut p, position, groups_end, watermark)
+}
+
+/// `publish` without the stream heads.
+pub fn publish_group(mut p: Published, position: u64, groups_end: u64, watermark: u64) {
+    p.groups.push(GroupStart { position, base: p.watermark })
+    p.sizes.push(GroupSize { length: (groups_end - position).to_u32(), count: (watermark - p.watermark).to_u32() })
+    p.newest.groups_end = groups_end
+    p.newest.next = watermark
+    p.watermark = watermark
+}
+
+/// Starts the next segment at the watermark. Returns the rolled segment's number and its groups.
+pub fn publish_roll(mut p: Published, epoch: u64) -> (u64, Vec<GroupStart>) {
+    p.sealed.push(p.newest)
+    p.newest = empty_segment(p.watermark, epoch)
+    p.sizes.clear()
+    (p.sealed.len() - 1, std.mem.replace(mut p.groups, Vec.new<GroupStart>()))
+}
+
+/// Sets a stream's value. Only a new stream costs a copy of its id.
+pub fn put<V>(mut map: std.SecureMap<Vec<u8>, V>, stream: Vec<u8>, move value: V) {
+    match map.index_of_slice_opt(stream) {
+        .Some(i) => {
+            let values = map.values_view_mut()
+            values[i] = move value
+        },
+        .None => map.insert(stream.clone(), move value),
+    }
+}
+
+/// Puts the segments that a read of `max` records from `from` goes through into `plan`. Returns the
+/// number of the first and, if the newest segment is among them, where to start in it.
+priv fn plan_read(p: Published, from: u64, max: u64, mut plan: Vec<ReadSegment>) -> (u64, Option<ReadStart>) {
+    plan.clear()
+    if max == 0 || from >= p.watermark { return (0, .None) }
+    let (first, last) = overlapping(p.sealed.view_of(), from, max)
+    for i in first..last { plan.push(p.sealed[i]) }
+    // It holds a record at or after `from`, because `from` is under the watermark.
+    let reaches = p.newest.next > p.newest.base && (from >= p.newest.base || p.newest.base - from < max)
+    if !reaches { return (first, .None) }
+    plan.push(p.newest)
+    (first, .Some(start_in_groups(p.groups.view_of(), p.newest.groups_end, from, max)))
+}
+
+/// The group to go on at when a read failed at `position` of segment `segment`, if no group is there:
+/// a close frame is damaged, and the log knows its newest segment's groups without it, as Rust's does.
+priv fn past_close(p: Published, segment: u64, position: u64) -> Option<GroupStart> {
+    if p.newest.base != segment { return .None }
+    let low: u64 = 0
+    let high = p.groups.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if p.groups[middle].position < position { low = middle + 1 } else { high = middle }
+    }
+    if low == p.groups.len() || p.groups[low].position == position { .None } else { .Some(p.groups[low]) }
+}
+
+/// `SegmentLog.read_into`. The lock is held only to note which durable bytes to read, and those
+/// never change, so the writer goes on meanwhile.
+pub fn read_live<O: ReadOutput>(core: Core, from: u64, max: u64, max_bytes: u64, mut out: O) needs { std.sys.Fs } fails { segment_log.ReadError } {
+    ReadOutput.reset(mut out)
+    let state = core.readers.with({ mut idle => std.Vec.try_pop(mut idle) }) ?? ReadState.new()
+    let plan = std.mem.replace(mut state.plan, Vec.new<ReadSegment>())
+    let (first, tail) = core.published.with { mut p => plan_read(p, from, max, mut plan) }
+    state.detours.clear()
+    let result = try read_segments(core.source, mut state, plan.view_of(), first, tail, from, max, max_bytes, mut out)
+    while result is .Err(.Corrupt { segment, position }) {
+        let Option.Some(group) = core.published.with({ mut p => past_close(p, segment, position) }) else { break }
+        // One detour did not help, so something else is wrong there.
+        if state.detours.contains(group) { break }
+        state.detours.push(group)
+        result = try read_segments(core.source, mut state, plan.view_of(), first, tail, from, max, max_bytes, mut out)
+    }
+    state.plan = move plan
+    let left = Option.Some(move state)
+    core.readers.with { mut idle =>
+        if idle.len() < IDLE_READERS {
+            match move std.mem.replace(mut left, Option.None) { .Some(r) => idle.push(move r), .None => {} }
+        }
+    }
+    result?
+}

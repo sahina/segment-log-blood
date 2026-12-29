@@ -1,0 +1,147 @@
+/// Expected revisions, from admission to the bytes on disk (rust: writer.rs, `revisions`).
+namespace segment_log.revision
+
+priv fn rec(stream: str, expected: segment_log.ExpectedRevision) -> segment_log.NewRecord {
+    segment_log.NewRecord { stream: segment_log.testing.bytes(stream), expected, payload: segment_log.testing.bytes(stream) }
+}
+
+/// `offset@revision` for each record of an accepted submit, or `wrong INDEX ACTUAL`.
+priv fn words(result: Result<segment_log.Committed, segment_log.CommitError>) -> str {
+    let out = ""
+    match result {
+        .Ok(c) => for p in c.records { out.push("${p.offset}@${p.revision} ") },
+        .Err(e) => match e {
+            .WrongRevision { index, actual } => match actual {
+                .Some(revision) => out.push("wrong $index at $revision"),
+                .None => out.push("wrong $index empty"),
+            },
+            _ => out.push("$e"),
+        },
+    }
+    out
+}
+
+priv fn send(log: segment_log.SegmentLog, move records: Vec<segment_log.NewRecord>) -> str needs { std.sys.Clock } fails { segment_log.AppendError } {
+    words(try log.append(segment_log.Submit { records: move records })?.wait())
+}
+
+/// `stream@revision` of every record on disk, one string for each group.
+priv fn on_disk() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let groups: Vec<str> = []
+    for g in segment_log.testing.scan(std.sys.Fs.read(segment_log.testing.SEGMENT)?).groups {
+        let line = ""
+        for r in g { line.push("${std.text.from_utf8_lossy(r.stream)}@${r.revision} ") }
+        groups.push(move line)
+    }
+    groups
+}
+
+test "Empty and At are checked against the log, and a refusal uses no offset" {
+    provide { segment_log.testing.Machine } {
+        segment_log.SegmentLog.scoped("/log", segment_log.Options {}) { log =>
+            assert send(log, [rec("s", .At(0))])? == "wrong 0 empty"
+            assert send(log, [rec("s", .Empty)])? == "0@0 "
+            assert send(log, [rec("s", .Empty)])? == "wrong 0 at 0"
+            assert send(log, [rec("s", .At(1))])? == "wrong 0 at 0"
+            assert send(log, [rec("s", .At(0))])? == "1@1 "
+            assert send(log, [rec("s", .At(0))])? == "wrong 0 at 1"
+            assert send(log, [rec("t", .At(1))])? == "wrong 0 empty"
+            assert log.stream_head(b"t") is .None
+            assert log.watermark() == 2
+        }?
+        // The refused submits wrote no group.
+        assert on_disk()? == ["s@0 ", "s@1 "]
+    }
+}
+
+test "a wrong revision at each position refuses the whole submit" {
+    provide { segment_log.testing.Machine } {
+        segment_log.SegmentLog.scoped("/log", segment_log.Options {}) { log =>
+            assert send(log, [rec("a", .Empty)])? == "0@0 "
+            assert send(log, [rec("a", .Empty), rec("b", .Empty), rec("c", .Empty)])? == "wrong 0 at 0"
+            assert send(log, [rec("a", .At(0)), rec("b", .At(4)), rec("c", .Empty)])? == "wrong 1 empty"
+            assert send(log, [rec("a", .At(0)), rec("b", .Empty), rec("c", .At(0))])? == "wrong 2 empty"
+            assert log.watermark() == 1 && log.stream_head(b"b") is .None
+            assert send(log, [rec("a", .At(0)), rec("b", .Empty), rec("c", .Empty)])? == "1@1 2@0 3@0 "
+        }?
+        assert on_disk()? == ["a@0 ", "a@1 b@0 c@0 "]
+    }
+}
+
+test "a record sees the records of its stream earlier in the submit" {
+    provide { segment_log.testing.Machine } {
+        segment_log.SegmentLog.scoped("/log", segment_log.Options {}) { log =>
+            // The streams sort in another order than they are given in.
+            assert send(log, [rec("z", .Empty), rec("a", .Empty), rec("z", .At(0)), rec("a", .At(0)), rec("z", .At(1))])? == "0@0 1@0 2@1 3@1 4@2 "
+            assert send(log, [rec("z", .At(2)), rec("z", .At(2))])? == "wrong 1 at 3"
+            assert send(log, [rec("n", .Empty), rec("n", .Empty)])? == "wrong 1 at 0"
+            assert send(log, [rec("n", .Empty), rec("n", .At(1))])? == "wrong 1 at 0"
+        }?
+        assert on_disk()? == ["z@0 a@0 z@1 a@1 z@2 "]
+    }
+}
+
+test "the first wrong record in submit order is the one reported" {
+    provide { segment_log.testing.Machine } {
+        segment_log.SegmentLog.scoped("/log", segment_log.Options {}) { log =>
+            assert send(log, [rec("z", .At(7)), rec("a", .At(8))])? == "wrong 0 empty"
+            assert send(log, [rec("a", .Empty), rec("z", .Empty), rec("z", .At(5)), rec("a", .At(6))])? == "wrong 2 at 0"
+            // What follows a wrong record in its stream does not count, even if it would match.
+            assert send(log, [rec("a", .Empty), rec("a", .Empty), rec("a", .At(0)), rec("a", .At(9))])? == "wrong 1 at 0"
+        }?
+        assert on_disk()? == Vec.new<str>()
+    }
+}
+
+test "a submit sees the group it joins, and a refused one leaves no trace in it" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        segment_log.SegmentLog.scoped("/log", segment_log.Options { linger: std.time.millis(5) }) { log =>
+            let submits: Vec<Vec<segment_log.NewRecord>> = [
+                [rec("a", .Empty)],
+                [rec("a", .Empty)],
+                [rec("a", .At(0)), rec("b", .Empty)],
+                // `a` and `c` are fine here; `b` refuses all three.
+                [rec("a", .At(1)), rec("c", .Empty), rec("b", .At(1))],
+                [rec("c", .At(0))],
+                [rec("c", .Empty), rec("a", .At(1))],
+                [rec("b", .At(0))],
+            ]
+            let inbox = segment_log.Completions.new()
+            defer inbox.close()
+            let n = submits.len()
+            for i in 0..n {
+                let records = std.mem.replace(mut submits[i], [])
+                log.append_to(segment_log.Submit { records: move records }, inbox, i)?
+            }
+            let done: Vec<segment_log.Completion> = []
+            while inbox.wait(mut done)? > 0 {}
+            let answers: Vec<str> = Vec.filled(n, "")
+            for d in done { answers[d.token] = words(d.result) }
+            assert answers == ["0@0 ", "wrong 0 at 0", "1@1 2@0 ", "wrong 2 at 0", "wrong 0 empty", "3@0 4@2 ", "5@1 "]
+            assert log.stream_head(b"a") == Option.Some(segment_log.StreamHead { revision: 2, offset: 4 })
+        }?
+        // One group, although a refused submit came between.
+        assert on_disk()? == ["a@0 a@1 b@0 c@0 a@2 b@1 "]
+    }
+}
+
+test "a wrong revision is answered even when the submit would not fit the group" {
+    provide { segment_log.testing.Machine } {
+        // Room for two records of 16 + 1 + 1 bytes beside the 32 byte header.
+        segment_log.SegmentLog.scoped("/log", segment_log.Options { group_byte_cap: 68 }) { log =>
+            let inbox = segment_log.Completions.new()
+            defer inbox.close()
+            log.append_to(segment_log.Submit { records: [rec("a", .Empty)] }, inbox, 0)?
+            // Two records do not fit beside the first.
+            log.append_to(segment_log.Submit { records: [rec("a", .At(0)), rec("b", .At(3))] }, inbox, 1)?
+            log.append_to(segment_log.Submit { records: [rec("c", .Empty)] }, inbox, 2)?
+            let done: Vec<segment_log.Completion> = []
+            while inbox.wait(mut done)? > 0 {}
+            let answers: Vec<str> = Vec.filled(3, "")
+            for d in done { answers[d.token] = words(d.result) }
+            assert answers == ["0@0 ", "wrong 1 empty", "1@0 "]
+        }?
+        // It did not end the group.
+        assert on_disk()? == ["a@0 c@0 "]
+    }
+}

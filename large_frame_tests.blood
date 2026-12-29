@@ -1,0 +1,229 @@
+/// Reads of frames larger than the read window, up to the largest group, from a sealed log and from a
+/// live one: what they return, and that they refuse a frame damaged anywhere.
+namespace segment_log
+
+/// The records of each submit, and so of each group: one frame under a window, one over it with many
+/// records, the largest group there is, small ones, and another large one that the log ends with.
+const LARGE_GROUPS: [u64; 9] = [1, 300, 1, 2, 3, 2000, 1, 150, 2]
+/// The submit whose group is as large as a group can be.
+const LARGEST: u64 = 2
+
+priv fn large_payload(group: u64, i: u64) -> u64 {
+    // A one-byte stream and no key.
+    if group == LARGEST { return segment_log.codec.GROUP_BODY_LIMIT - segment_log.codec.GROUP_HEADER_LEN - segment_log.codec.ENTRY_HEADER_LEN - 1 }
+    if LARGE_GROUPS[group] == 2000 { i % 90 } else { i * 53 % 2000 }
+}
+
+/// All the records of the log, in order.
+priv fn large_records() -> Vec<Record> {
+    let all: Vec<Record> = []
+    for group in 0..LARGE_GROUPS.len() {
+        for _ in 0..LARGE_GROUPS[group] {
+            let i = all.len()
+            all.push(Record { offset: i, stream: [(i % 2).to_u8()], revision: i / 2, key: .None, payload: Vec.filled(large_payload(group, i), (i % 251).to_u8()) })
+        }
+    }
+    all
+}
+
+priv fn large_append(log: SegmentLog, all: Vec<Record>) needs { std.sys.Clock } fails { AppendError, CommitError } {
+    let at: u64 = 0
+    for count in LARGE_GROUPS {
+        let records: Vec<NewRecord> = []
+        for r in all.view_of()[at..at + count] {
+            records.push(NewRecord { stream: r.stream.clone(), expected: if r.revision == 0 { .Empty } else { .At(r.revision - 1) }, payload: r.payload.clone() })
+        }
+        at += count
+        let _ = log.append(Submit { records: move records })?.wait()?
+    }
+}
+
+/// A group frame in a segment file.
+@derive(Copy)
+priv struct LargeFrame {
+    segment: u64
+    position: u64
+    length: u64
+    base: u64
+    count: u64
+}
+
+priv fn large_frames(dir: str) -> Vec<LargeFrame> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<LargeFrame> = []
+    for segment in segment_log.engine.segment_bases(dir)? {
+        let file = std.sys.Fs.read(segment_log.engine.segment_path(dir, segment))?
+        let d = file.view_of()
+        let at = segment_log.codec.HEADER_LEN
+        while at + 32 <= d.len() {
+            let length = 8 + std.bytes.load_u32_le(d, at).to_u64()
+            if d[at + 8] == segment_log.codec.KIND_GROUP {
+                all.push(LargeFrame { segment, position: at, length, base: std.bytes.load_u64_le(d, at + 20), count: std.bytes.load_u32_le(d, at + 28).to_u64() })
+            }
+            at += length
+        }
+    }
+    all
+}
+
+/// Flips the bits of one byte of a segment file, which readers may have open.
+priv fn large_flip(dir: str, segment: u64, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = segment_log.engine.segment_path(dir, segment)
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let byte = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(fd, at, 1, mut byte)?
+    assert got == 1
+    let flipped: [u8; 1] = [byte.view_of()[0] ^ 255]
+    let _ = std.sys.Fs.write_at(fd, at, flipped)?
+}
+
+/// Reads around the start and the end of every frame, and some between, under several limits. `read` is
+/// `read_within` of a sealed or a live log.
+priv fn large_check_reads(all: Vec<Record>, frames: Vec<LargeFrame>, read: (u64, u64, u64) -> Result<Vec<Record>, ReadError>) fails { ReadError } {
+    for f in frames {
+        for from in [f.base, f.base + 1, f.base + f.count / 2, f.base + f.count - 1] {
+            for max in [1u64, 64, 700] {
+                for max_bytes in [1u64, 5000, std.u64.MAX] {
+                    let got = read(from, max, max_bytes)?
+                    assert got.len() == reader_expected_count(all, from, max, max_bytes)
+                    for i in 0..got.len() { assert got[i] == all[from + i] }
+                }
+            }
+        }
+    }
+    let whole = read(0, std.u64.MAX, std.u64.MAX)?
+    assert whole == all
+}
+
+/// Damages each frame at each of several bytes. A read of its last record must then fail with its
+/// place, unless the reader still holds the frame, and must work again once the byte is back.
+priv fn large_check_damage(dir: str, all: Vec<Record>, frames: Vec<LargeFrame>, read: (u64, u64, u64) -> Result<Vec<Record>, ReadError>) needs { std.sys.Fs } fails { ReadError, std.sys.IoError } {
+    for n in 0..frames.len() {
+        let f = frames[n]
+        // A read of the largest frame leaves the window with that frame alone.
+        let other = frames[if n == LARGEST { frames.len() - 1 } else { LARGEST }]
+        let last = f.base + f.count - 1
+        let want = Result<Vec<Record>, ReadError>.Err(.Corrupt { segment: f.segment, position: f.position })
+        for at in [3u64, 5, 12, 41, 65_535, 65_536, f.length / 2, f.length - 1] {
+            if at >= f.length { continue }
+            let _ = read(other.base, 1, 1)?
+            large_flip(dir, f.segment, f.position + at)?
+            let bad = read(last, 1, std.u64.MAX)
+            let again = read(last, 1, std.u64.MAX)
+            // Records that use up the byte limit before this frame come without a look at it.
+            let before = if n > 0 { read(f.base - 1, 5, 1) } else { Result<Vec<Record>, ReadError>.Ok([]) }
+            // That can leave damaged bytes in the window, so another read takes it.
+            let _ = read(other.base, 1, 1)?
+            large_flip(dir, f.segment, f.position + at)?
+            assert bad == want && again == want
+            assert before is .Ok(records) && records.len() == std.num.min(n, 1) && (n == 0 || records[0] == all[f.base - 1])
+            assert read(last, 1, std.u64.MAX)?[0] == all[last]
+        }
+        if f.count > 1 {
+            let _ = read(other.base, 1, 1)?
+            let _ = read(f.base, 1, 1)?
+            large_flip(dir, f.segment, f.position + f.length - 1)?
+            // Its bytes were checked, and none were read since.
+            let held = read(last, 1, std.u64.MAX)
+            let _ = read(other.base, 1, 1)?
+            let bad = read(last, 1, std.u64.MAX)
+            large_flip(dir, f.segment, f.position + f.length - 1)?
+            assert held is .Ok(records) && records[0] == all[last]
+            assert bad == want
+
+            // The same when what took the window from it was a read that failed before it checked a frame.
+            // Not the frame right after it, whose header is read with it.
+            let far = if n + 1 == LARGEST { frames[frames.len() - 1] } else { other }
+            let _ = read(f.base, 1, 1)?
+            large_flip(dir, far.segment, far.position + 3)?
+            let failed = read(far.base, 1, 1)
+            large_flip(dir, f.segment, f.position + f.length - 1)?
+            let bad = read(last, 1, std.u64.MAX)
+            large_flip(dir, f.segment, f.position + f.length - 1)?
+            large_flip(dir, far.segment, far.position + 3)?
+            assert failed is .Err(_) && bad == want
+        }
+    }
+}
+
+priv fn large_check_sealed(dir: str, damage: bool) needs { std.sys.Fs, std.sys.Random } fails { OpenError } {
+    for window in [65_536u64, 100, 300_000] {
+        let reader = LogReader.open(dir)?
+        let all = try reader.read(0, std.u64.MAX)
+        reader.close()
+        let limited = open_limited(dir, segment_log.engine.ReadLimits { window })?
+        let checked: Option<()> = match all { .Ok(some) => try large_check_sealed_reader(mut limited, dir, some, damage), .Err(_) => .None }
+        limited.close()
+        assert checked is .Some(_)
+    }
+}
+
+priv fn large_check_sealed_reader(mut reader: LogReader, dir: str, all: Vec<Record>, damage: bool) needs { std.sys.Fs } fails { ReadError, std.sys.IoError } {
+    let frames = large_frames(dir)?
+    large_check_reads(all, frames) { from, max, max_bytes => try reader.read_within(from, max, max_bytes) }?
+    if damage { large_check_damage(dir, all, frames) { from, max, max_bytes => try reader.read_within(from, max, max_bytes) }? }
+}
+
+@timeout(ms: 300_000)
+test "frames up to the largest group read back, and fail when damaged, live and sealed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let all = large_records()
+        let options = Options { group_byte_cap: segment_log.codec.GROUP_BODY_LIMIT, roll_bytes: 8_600_000, linger: std.time.Duration { ns: 0 } }
+        let core = segment_log.engine.prepare(dir, move options, segment_log.engine.Limits {}, false)?
+        drive(move core) { log =>
+            large_append(log, all)?
+            let frames = large_frames(dir)?
+            // One group for each submit; the first segment rolled, and the last one still takes groups.
+            assert frames.len() == LARGE_GROUPS.len() && frames[2].segment == 0 && frames[3].segment > 0 && frames[8].segment == frames[3].segment
+            assert frames[LARGEST].length == 8 + segment_log.codec.GROUP_BODY_LIMIT && frames[1].length > 200_000 && frames[5].length > 65_536
+            large_check_reads(all, frames) { from, max, max_bytes => try log.read_within(from, max, max_bytes) }?
+            large_check_damage(dir, all, frames) { from, max, max_bytes => try log.read_within(from, max, max_bytes) }?
+            log.seal()?
+        }
+        large_check_sealed(dir, true)?
+        let reader = LogReader.open(dir)?
+        let read = try reader.read(0, std.u64.MAX)
+        reader.close()
+        assert read? == all
+    }
+}
+
+@timeout(ms: 120_000)
+test "a byte flipped anywhere in a golden log's groups fails the read, in versions 3 and 4" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        for (from, name) in [(READER_GOLDEN_V3, "v3"), (READER_GOLDEN_V4, "v4")] {
+            let dir = root.join(name)?
+            reader_copy_log(from, dir)?
+            large_check_sealed(dir, false)?
+            let reader = LogReader.open(dir)?
+            let checked: Option<()> = try flip_every_group_byte(mut reader, dir)
+            reader.close()
+            assert checked is .Some(_)
+        }
+    }
+}
+
+priv fn flip_every_group_byte(mut reader: LogReader, dir: str) needs { std.sys.Fs } fails { ReadError, std.sys.IoError } {
+    let frames = large_frames(dir)?
+    assert frames.len() > 3
+    for f in frames {
+        // The segment's table, which must not come from the damaged bytes.
+        let _ = reader.read(f.base, 1)?
+        let other = frames[if f.segment == frames[0].segment { frames.len() - 1 } else { 0u64 }]
+        for at in 0..f.length {
+            let _ = reader.read(other.base, 1)?
+            large_flip(dir, f.segment, f.position + at)?
+            let bad = try reader.read(f.base, f.count)
+            let batch = ReadBatch.new()
+            let bad_batch = try reader.read_into(f.base, f.count, std.u64.MAX, mut batch)
+            large_flip(dir, f.segment, f.position + at)?
+            assert bad is .Err(.Corrupt { segment, position }) && segment == f.segment && position == f.position
+            assert bad_batch == .Err(ReadError.Corrupt { segment: f.segment, position: f.position }) && batch.is_empty()
+        }
+    }
+}

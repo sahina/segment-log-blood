@@ -1,0 +1,243 @@
+/// What happens to the lock, the queue and the handles when a log is left (rust:
+/// acceptance/drop.rs, pending_keys.rs, open.rs, tests/process_crash.rs).
+namespace segment_log
+
+priv fn opens_again(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        SegmentLog.scoped(dir, NOW) { log => let _ = log.watermark() }?
+        "opens"
+    } catch {
+        OpenError.Locked => "locked",
+        _ => "refused",
+    }
+}
+
+/// Queues a keyed submit, a retry of it and one more under an hour's linger, and leaves at once.
+priv fn leave_three(inbox: Completions, left: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let linger = std.time.Duration { ns: 3_600_000_000_000 }
+    try {
+        SegmentLog.scoped("/log", Options { linger }) { log =>
+            queue_all(log, inbox, 0, [[under("k", "s", "1")], [under("k", "s", "1")], [plain("t", "2")]])?
+        }?
+    } catch { _ => { assert false } }
+    left.store(true, .Release)
+}
+
+/// Queues three submits where a group takes one, and leaves.
+priv fn leave_behind_cap(gate: std.sync.Shared<std.sync.Mutex<segment_log.testing.Gate>>, inbox: Completions) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let cap = segment_log.codec.GROUP_HEADER_LEN + segment_log.codec.ENTRY_HEADER_LEN + 2
+    try {
+        SegmentLog.scoped("/log", Options { group_byte_cap: cap, linger: std.time.Duration { ns: 0 } }) { log =>
+            segment_log.testing.hold(gate, "write", ".seg")
+            queue_all(log, inbox, 0, [[plain("b", "1")], [plain("c", "2")], [plain("d", "3")]])?
+        }?
+    } catch { _ => { assert false } }
+}
+
+/// Whether a body that appends and then fails gives its failure back.
+priv fn fails_inside(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        SegmentLog.scoped(dir, NOW) { log =>
+            let _ = send(log, [plain("a", "0")])?
+            let _ = std.sys.Fs.read("/no/such/file")?
+        }?
+        false
+    } catch { _ => true }
+}
+
+/// Holds the log open until the task is cancelled.
+priv fn sit_inside(inside: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        SegmentLog.scoped("/log", NOW) { log =>
+            inside.store(true, .Release)
+            std.tasks.fiber_sleep(3_600_000_000_000)
+            let _ = log.watermark()
+        }?
+    } catch { _ => {} }
+}
+
+/// Poisons a log while its sealer is held, and leaves it.
+priv fn leave_poisoned(gate: std.sync.Shared<std.sync.Mutex<segment_log.testing.Gate>>, left: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        SegmentLog.scoped("/log", Options { roll_bytes: 200, linger: std.time.Duration { ns: 0 } }) { log =>
+            let big: Vec<u8> = Vec.filled(200, '0')
+            let first = NewRecord { stream: b"a", expected: .Empty, payload: move big }
+            assert appended(send(log, [move first])?, [position(0, 0)])
+            // The next group rolls. The sealer stops at the old segment's flush, and the writer's
+            // flush of the new one fails.
+            segment_log.testing.hold(gate, "sync", "00000000000000000000.seg")
+            assert send(log, [plain("b", "1")])? is .Ok(_)
+            assert segment_log.testing.await_held(gate)
+            segment_log.testing.hold(gate, "sync", "00000000000000000001.seg")
+            let inbox = Completions.new()
+            defer inbox.close()
+            queue_all(log, inbox, 0, [[plain("c", "2")]])?
+            assert segment_log.testing.await_held(gate)
+            segment_log.testing.release_failed(gate)
+            assert drained(inbox)? == ["0: indeterminate"]
+        }?
+    } catch { _ => { assert false } }
+    left.store(true, .Release)
+}
+
+// DROP.linger, DROP.lock, DROP.outlive
+test "leaving commits without the linger, holds the lock until then, and the inbox gets the answers" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let inbox = Completions.new()
+            defer inbox.close()
+            let left = std.sync.Atomic.new(false)
+            let began = std.sys.Clock.now()
+            scope {
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let owner = fork { leave_three(inbox, left) }
+                assert segment_log.testing.await_held(gate)
+                // The body is over and the last group is at its flush.
+                assert std.sys.Clock.now() - began < 1_000_000_000
+                assert !left.load(.Acquire) && polled(inbox).len() == 0
+                assert opens_again("/log") == "locked"
+                segment_log.testing.release(gate)
+                std.tasks.Task.join_ok(move owner)
+            }
+            assert polled(inbox) == ["0: at 0", "1: matched 0", "2: at 1"]
+            assert opens_again("/log") == "opens"
+        }
+    }
+}
+
+// DROP.outlive. `scoped` cannot return a `Pending`, so only `open` and `close` let one outlive its log.
+@timeout(ms: 60_000)
+test "a Pending that outlives its closed log still has its answer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let owner = SegmentLog.open(root.join("log")?, Options {})?
+        let sent = try owner.log.append(Submit { records: [plain("s", "1")] })
+        owner.close()
+        match move sent {
+            .Ok(pending) => assert appended(try pending.wait(), [position(0, 0)]),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+// DROP.fail, DROP.poisoned, LOCK-RELEASE
+test "a failure while the queue drains answers everyone and still frees the lock" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let inbox = Completions.new()
+            defer inbox.close()
+            SegmentLog.scoped("/log", NOW) { log => let _ = send(log, [plain("a", "0")])? }?
+            scope {
+                let owner = fork { leave_behind_cap(gate, inbox) }
+                assert segment_log.testing.await_held(gate)
+                std.sys.Clock.sleep(std.time.millis(1))
+                segment_log.testing.release_failed(gate)
+                std.tasks.Task.join_ok(move owner)
+            }
+            assert polled(inbox) == ["0: indeterminate", "1: poisoned", "2: poisoned"]
+            SegmentLog.scoped("/log", NOW) { log =>
+                let back = log.read(0, 10)?
+                assert back.len() == 1 && back[0].payload == b"0"
+            }?
+        }
+    }
+}
+
+// LOCK-RELEASE
+test "a failed open, a body that fails and a cancelled scope all free the lock" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        // A directory where a segment file should be.
+        std.sys.Fs.make_dir_all("/bad/00000000000000000000.seg")?
+        assert opens_again("/bad") == "refused" && opens_again("/bad") == "refused"
+
+        assert fails_inside("/log")
+        assert opens_again("/log") == "opens"
+
+        let inside = std.sync.Atomic.new(false)
+        scope {
+            let owner = fork { sit_inside(inside) }
+            while !inside.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+            assert opens_again("/log") == "locked"
+            owner.cancel()
+        }
+        assert opens_again("/log") == "opens"
+    }
+}
+
+// DROP.sealer
+test "leaving a poisoned log waits for its sealer's flush, so nothing writes after the lock" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let left = std.sync.Atomic.new(false)
+            scope {
+                let owner = fork { leave_poisoned(gate, left) }
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert !left.load(.Acquire)
+                segment_log.testing.release_all(gate)
+                std.tasks.Task.join_ok(move owner)
+            }
+            segment_log.testing.forget(gate)
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert segment_log.testing.calls_of(gate, "write", "") == 0 && segment_log.testing.calls_of(gate, "sync", "") == 0
+            assert opens_again("/log") == "opens"
+        }
+    }
+}
+
+// OPT-DEFAULTS.2
+test "setting one budget leaves the other options at their defaults" {
+    let small = Options { pending_byte_budget: 1 }
+    assert small.queue_capacity == 4096 && small.group_byte_cap == 1_048_576 && small.pending_byte_budget == 1
+    assert Options {}.pending_byte_budget == 16_777_216
+}
+
+// OPEN-DIR.durable
+test "a log that open returned is on disk: a power cut at once keeps it, empty" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        // Only what was synced is sure to live through the cut, names included.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+        SegmentLog.scoped("/log", NOW) { _ =>
+            // Nothing after `open` reaches the disk: the first later change is the cut.
+            let _ = std.sim.Disk.run(.Cut { at: 1, before: true })?
+        }?
+        // The close frame met the cut.
+        assert std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }
+        let _ = std.sim.Disk.run(.CutCrash { seed })?
+        assert segment_log.engine.segment_bases("/log")?.len() == 1
+        SegmentLog.scoped("/log", NOW) { log =>
+            assert log.watermark() == 0
+            assert appended(send(log, [plain("s", "1")])?, [position(0, 0)])
+        }?
+    }
+}
+
+/// Whether another process can take the lock on `path` without waiting.
+priv fn another_process_locks(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/lockf")
+    for a in ["-s", "-k", "-t", "0"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "/usr/bin/true")
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+// ORACLE-11.proc. It needs `lockf`, which takes the same advisory lock as another writer would.
+@timeout(ms: 60_000)
+test "another process cannot take a live log's lock, and can once the log is closed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let owner = SegmentLog.open(dir.clone(), Options {})?
+        let while_open = another_process_locks(std.path.join(dir, "LOCK"))
+        owner.close()
+        assert !while_open
+        assert another_process_locks(std.path.join(dir, "LOCK"))
+    }
+}

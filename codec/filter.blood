@@ -1,0 +1,151 @@
+// The key filter: the fences of the key index pages, then a blocked Bloom filter.
+namespace segment_log.codec
+
+pub const BLOCK_BYTES: u64 = 64
+pub const KEYS_PER_BLOCK: u64 = 32
+priv const SALTS: [u32; 11] = [
+    0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
+    0x1d0f3e9b, 0x6ac1e2f5, 0xb3a8c64d,
+]
+
+/// The block, and the bits in it, that a hash sets.
+@derive(Copy)
+pub struct Probes {
+    pub block: u64
+    pub bits: [u64; 11]
+}
+
+pub fn probes(hash: u64, blocks: u64) -> Probes {
+    let low = hash.to_u32()
+    let bits: [u64; 11] = [0; 11]
+    for i in 0..11u64 {
+        bits[i] = (low.wrapping_mul(SALTS[i]) >> 23).to_u64()
+    }
+    Probes { block: ((hash >> 32) * blocks) >> 32, bits }
+}
+
+pub fn page_count(count: u64) -> u64 {
+    (count + PAGE_ENTRIES - 1) / PAGE_ENTRIES
+}
+
+priv fn block_count(count: u64) -> u64 {
+    (count + KEYS_PER_BLOCK - 1) / KEYS_PER_BLOCK
+}
+
+/// The bytes of the fences and blocks for `count` keyed records.
+pub fn filter_size(count: u64) -> u64 {
+    8 * page_count(count) + BLOCK_BYTES * block_count(count)
+}
+
+/// The zero bytes that end a key filter frame at file position `filter_at`, so that the key index
+/// pages after it start on a 4 KiB boundary. A decoder that knows the position checks this.
+pub fn filter_padding(filter_at: u64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let pages_at = filter_at + 2 * (ENVELOPE_LEN + BODY_HEADER_LEN) + filter_size(count)
+    (PAGE_SIZE - pages_at % PAGE_SIZE) % PAGE_SIZE
+}
+
+/// Checks a key filter body after its body header: fences, blocks and padding.
+priv fn check_filter_body(body: [u8], count: u64) fails { Error } {
+    let size = filter_size(count)
+    if body.len() < size { fail .Length }
+    let padding = body.len() - size
+    // The padding's length depends on the frame's file position; here it is only bounded and zero.
+    if padding >= PAGE_SIZE || (count == 0 && padding != 0) { fail .Length }
+    for b in body[size..] {
+        if b != 0 { fail .Reserved }
+    }
+    let pages = page_count(count)
+    for i in 1..pages {
+        if std.bytes.load_u64_le(body, 8 * (i - 1)) > std.bytes.load_u64_le(body, 8 * i) {
+            fail .Order
+        }
+    }
+}
+
+/// A segment's key filter, which outlives the bytes it was read from.
+pub struct KeyFilter {
+    priv count: u64
+    /// The fences, then the blocks, as on disk.
+    priv bytes: Vec<u8>
+}
+
+/// Copies the `filter` of a decoded `Body.KeyFilter`, which `decode` has checked.
+pub fn KeyFilter.load(count: u64, filter: [u8]) -> KeyFilter requires filter.len() == filter_size(count) {
+    KeyFilter { count, bytes: std.slice.to_vec(filter) }
+}
+
+/// The number of keyed records in the segment.
+pub fn KeyFilter.count(f: KeyFilter) -> u64 {
+    f.count
+}
+
+/// The hash of the first entry of key index page `page`.
+pub fn KeyFilter.fence(f: KeyFilter, page: u64) -> u64 requires page < page_count(f.count()) {
+    std.bytes.load_u64_le(f.bytes, 8 * page)
+}
+
+pub fn KeyFilter.memory_bytes(f: KeyFilter) -> u64 {
+    f.bytes.len()
+}
+
+/// The fences and blocks, as on disk.
+pub fn KeyFilter.view_of(f: KeyFilter) -> [u8] from { f } {
+    f.bytes.view_of()
+}
+
+/// The first byte of the block that `hash` probes: a read that loads its cache line early.
+pub fn KeyFilter.touch(f: KeyFilter, hash: u64) -> u8 {
+    let blocks = block_count(f.count)
+    if blocks == 0 { return 0 }
+    f.bytes[8 * page_count(f.count) + BLOCK_BYTES * probes(hash, blocks).block]
+}
+
+/// False when the segment holds no key with this hash.
+pub fn KeyFilter.may_contain(f: KeyFilter, hash: u64) -> bool {
+    let blocks = block_count(f.count)
+    if blocks == 0 { return false }
+    let p = probes(hash, blocks)
+    let at = 8 * page_count(f.count) + BLOCK_BYTES * p.block
+    for bit in p.bits {
+        if f.bytes[at + bit / 8] & bit_mask(bit) == 0 { return false }
+    }
+    true
+}
+
+priv fn bit_mask(bit: u64) -> u8 {
+    let one: u8 = 1
+    one << (bit % 8).to_u8()
+}
+
+/// The key index pages `from..to` that can hold entries for `hash`.
+@derive(Copy, Eq, Show)
+pub struct Pages {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn KeyFilter.index_pages(f: KeyFilter, hash: u64) -> Pages {
+    let pages = page_count(f.count)
+    if pages == 0 { return Pages { from: 0, to: 0 } }
+    let below = fences_below(f, hash, false)
+    let through = fences_below(f, hash, true)
+    let from = if below == 0 { 0 } else { below - 1 }
+    Pages { from, to: std.num.max(through, from + 1) }
+}
+
+/// How many fences are below `hash`, or at most `hash` when `equal` is set.
+priv fn fences_below(f: KeyFilter, hash: u64, equal: bool) -> u64 {
+    let low: u64 = 0
+    let high = page_count(f.count)
+    while low < high {
+        let middle = low + (high - low) / 2
+        let fence = std.bytes.load_u64_le(f.bytes, 8 * middle)
+        if fence < hash || (equal && fence == hash) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}

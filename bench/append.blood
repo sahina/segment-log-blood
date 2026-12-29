@@ -1,0 +1,424 @@
+/// Closed-loop appends to a real directory: each caller sends its next submit when the last one is
+/// durable. One record with a key of its own for each submit, one stream for each caller, default
+/// options (1 ms linger). The record bytes are those of the Rust probe (compare/rust): an 8-byte
+/// stream id, a 16-byte key and a 256-byte payload of 0x5a that starts with the key.
+///
+///     append DIR CALLERS ROUNDS [TASKS [ROLL_BYTES [SEALED]]] [--threads|--pipelined] [--traced]
+///
+/// Modes:
+/// - no flag, TASKS 0: each caller is a pool task that blocks in `Pending.wait`. A blocked task holds
+///   a carrier thread, so no more than `carrier_limit` callers run at once.
+/// - no flag, TASKS n: n tasks share the callers, each through one `Completions` inbox. A caller sends
+///   its next submit when its answer arrives.
+/// - `--threads`: each caller is an OS thread of its own, with its own handle to the log
+///   (`SegmentLog.share`).
+/// - `--pipelined`: TASKS (default 4) tasks share the callers. In each round a task sends one submit
+///   for each of its callers, then takes all the answers.
+/// `--traced` opens with `open_traced` and also prints group sizes and flush times.
+///
+/// The clock starts when every caller thread or task is ready, and stops at the last answer. (The
+/// first mode has no such barrier when there are more callers than carriers.) An ack time starts just
+/// before the first `append` of a built submit and stops when the caller has the answer. A full queue
+/// is retried after `sched_yield`; the retry builds the submit again, inside the ack time.
+///
+/// With SEALED, the log first gets keyed records until that many rolled segments are sealed and in
+/// its key filter, before the clock starts. Compare such a run with one of the same ROLL_BYTES and no
+/// SEALED: a small ROLL_BYTES costs rolls too. DIR must not hold a log yet.
+namespace segment_log_bench.append
+
+priv const PAYLOAD: u64 = 256
+/// Rust's default for a spawned thread.
+priv const STACK: u64 = 2097152
+priv const READY_POLL_NS: u64 = 100_000
+
+pub shareable extern service Sched {
+    fn sched_yield() -> i32 = "sched_yield";
+}
+
+@derive(Copy)
+priv struct Plan {
+    callers: u64
+    rounds: u64
+    /// 0 for blocking callers.
+    tasks: u64
+    /// 0 for the default.
+    roll_bytes: u64
+    sealed: u64
+    threads: bool
+    pipelined: bool
+    traced: bool
+}
+
+/// What one thread or task saw.
+priv struct Took {
+    ack_ns: Vec<u64>
+    /// When it got its last answer.
+    last: u64
+    full: u64
+    wrong: u64
+    failed: bool
+}
+
+priv fn Took.empty() -> Took { Took { ack_ns: [], last: 0, full: 0, wrong: 0, failed: false } }
+
+priv fn Took.add(mut all: Took, move one: Took) {
+    let Took { ack_ns, last, full, wrong, failed } = move one
+    all.ack_ns.append_move(move ack_ns)
+    all.last = std.num.max(all.last, last)
+    all.full += full
+    all.wrong += wrong
+    all.failed = all.failed || failed
+}
+
+/// The start barrier.
+priv struct Gate {
+    ready: std.sync.Atomic<u64>
+    go: std.sync.WaitFlag
+}
+
+priv fn Gate.new() -> Gate { Gate { ready: std.sync.Atomic.new(0u64), go: std.sync.WaitFlag.new() } }
+
+priv fn Gate.arrive(g: Gate) {
+    let _ = g.ready.fetch_add(1, .AcqRel)
+    while !g.go.wait_timeout(1_000_000_000) {}
+}
+
+/// Waits for `n` arrivals, takes the time and lets them go.
+priv fn Gate.open(g: Gate, n: u64) -> u64 needs { std.sys.Clock } {
+    while g.ready.load(.Acquire) < n { std.sys.Clock.sleep(std.time.nanos(READY_POLL_NS)) }
+    let at = std.sys.Clock.now()
+    g.go.notify_all()
+    at
+}
+
+priv fn submit(caller: u64, round: u64) -> segment_log.Submit {
+    let stream: Vec<u8> = Vec.filled(8, 0u8)
+    let key: Vec<u8> = Vec.filled(16, 0u8)
+    let payload: Vec<u8> = Vec.filled(PAYLOAD, 0x5au8)
+    for i in 0..8 {
+        let c = ((caller >> (8 * i)) & 0xff).to_u8()
+        let r = ((round >> (8 * i)) & 0xff).to_u8()
+        stream[i] = c
+        key[i] = c
+        key[8 + i] = r
+        payload[i] = c
+        payload[8 + i] = r
+    }
+    segment_log.Submit {
+        records: [segment_log.NewRecord {
+            stream: move stream
+            expected: if round == 0 { .Empty } else { .At(round - 1) }
+            key: .Some(move key)
+            payload: move payload
+        }]
+    }
+}
+
+priv fn good(c: segment_log.Committed, round: u64) -> bool {
+    !c.deduplicated && c.records.len() == 1 && c.records[0].revision == round
+}
+
+/// One blocking caller.
+priv fn blocking(log: segment_log.SegmentLog, caller: u64, rounds: u64) -> Took needs { std.sys.Clock, Sched } {
+    let took = Took.empty()
+    took.ack_ns.reserve(rounds)
+    for round in 0..rounds {
+        let s = submit(caller, round)
+        let began = std.sys.Clock.now()
+        let pending = loop {
+            match move try log.append(move s) {
+                .Ok(p) => break move p,
+                .Err(e) => {
+                    if !(e is .Full) { took.failed = true; return move took }
+                    took.full += 1
+                    let _ = Sched.sched_yield()
+                    s = submit(caller, round)
+                },
+            }
+        }
+        match try pending.wait() {
+            .Ok(c) => {
+                took.last = std.sys.Clock.now()
+                took.ack_ns.push(took.last - began)
+                if !good(c, round) { took.wrong += 1 }
+            },
+            .Err(_) => { took.failed = true; return move took },
+        }
+    }
+    move took
+}
+
+/// Callers `first..first + count` in one task, each sending again when it is answered.
+priv fn inbox_task(log: segment_log.SegmentLog, gate: Gate, first: u64, count: u64, rounds: u64) -> Took needs { std.sys.Clock, Sched } {
+    let took = Took.empty()
+    took.ack_ns.reserve(count * rounds)
+    let round: Vec<u64> = Vec.filled(count, 0)
+    let began: Vec<u64> = Vec.filled(count, 0)
+    let inbox = segment_log.Completions.new()
+    defer inbox.close()
+    gate.arrive()
+    for i in 0..count {
+        if !send(log, inbox, first + i, i, 0, mut began, mut took) { return move took }
+    }
+    let done: Vec<segment_log.Completion> = []
+    loop {
+        let n = try { inbox.wait(mut done)? } catch { std.tasks.Cancelled { .. } => { took.failed = true; 0 } }
+        if n == 0 { break }
+        took.last = std.sys.Clock.now()
+        for d in done {
+            match d.result {
+                .Ok(c) => if !good(c, round[d.token]) { took.wrong += 1 },
+                .Err(_) => { took.failed = true; return move took },
+            }
+            took.ack_ns.push(took.last - began[d.token])
+            round[d.token] += 1
+            if round[d.token] < rounds {
+                if !send(log, inbox, first + d.token, d.token, round[d.token], mut began, mut took) { return move took }
+            }
+        }
+        done.clear()
+    }
+    move took
+}
+
+/// Callers `first..first + count` in one task, in lockstep rounds.
+priv fn pipelined_task(log: segment_log.SegmentLog, gate: Gate, first: u64, count: u64, rounds: u64) -> Took needs { std.sys.Clock, Sched } {
+    let took = Took.empty()
+    took.ack_ns.reserve(count * rounds)
+    let began: Vec<u64> = Vec.filled(count, 0)
+    let inbox = segment_log.Completions.new()
+    defer inbox.close()
+    let done: Vec<segment_log.Completion> = []
+    gate.arrive()
+    for round in 0..rounds {
+        for i in 0..count {
+            if !send(log, inbox, first + i, i, round, mut began, mut took) { return move took }
+        }
+        loop {
+            let n = try { inbox.wait(mut done)? } catch { std.tasks.Cancelled { .. } => { took.failed = true; 0 } }
+            if n == 0 { break }
+            took.last = std.sys.Clock.now()
+            for d in done {
+                match d.result {
+                    .Ok(c) => if !good(c, round) { took.wrong += 1 },
+                    .Err(_) => { took.failed = true; return move took },
+                }
+                took.ack_ns.push(took.last - began[d.token])
+            }
+            done.clear()
+        }
+    }
+    move took
+}
+
+/// Queues one submit for `inbox`. False when the log refused it.
+priv fn send(log: segment_log.SegmentLog, inbox: segment_log.Completions, caller: u64, token: u64, round: u64, mut began: Vec<u64>, mut took: Took) -> bool needs { std.sys.Clock, Sched } {
+    let s = submit(caller, round)
+    began[token] = std.sys.Clock.now()
+    loop {
+        match try log.append_to(move s, inbox, token) {
+            .Ok(_) => return true,
+            .Err(e) => {
+                if !(e is .Full) { took.failed = true; return false }
+                took.full += 1
+                let _ = Sched.sched_yield()
+                s = submit(caller, round)
+            },
+        }
+    }
+}
+
+/// The callers as pool tasks. Returns when they started, 0 for no threads, and what they saw.
+priv fn tasks(log: segment_log.SegmentLog, plan: Plan) -> (u64, u64, Took) needs { std.sys.Clock, std.tasks.Tasks, Sched } {
+    let n = if plan.tasks == 0 { plan.callers } else { plan.tasks }
+    let gate = Gate.new()
+    let barrier = plan.tasks > 0 || plan.callers + 10 <= std.tasks.Tasks.carrier_limit()
+    let began: u64 = 0
+    let all = Took.empty()
+    scope {
+        let forked = Vec.new_linear<std.tasks.Task<Took, std.tasks.NoError>>()
+        if !barrier { began = std.sys.Clock.now() }
+        for t in 0..n {
+            let first = plan.callers * t / n
+            let count = plan.callers * (t + 1) / n - first
+            forked.push_linear(fork {
+                if plan.pipelined {
+                    pipelined_task(log, gate, first, count, plan.rounds)
+                } else if plan.tasks > 0 {
+                    inbox_task(log, gate, first, count, plan.rounds)
+                } else {
+                    if barrier { gate.arrive() }
+                    blocking(log, first, plan.rounds)
+                }
+            })
+        }
+        if barrier { began = gate.open(n) }
+        std.Vec.drain_with(move forked) { move t: std.tasks.Task<Took, std.tasks.NoError> => all.add(std.tasks.Task.join_ok(move t)) }
+    }
+    (began, 0, move all)
+}
+
+priv struct Seat {
+    log: segment_log.SegmentLog
+    gate: std.sync.Shared<Gate>
+    caller: u64
+    rounds: u64
+}
+
+priv fn Seat.leave(move seat: Seat) needs { std.sys.Fs } {
+    let Seat { log, gate, caller: _, rounds: _ } = move seat
+    log.release()
+    std.sync.Shared.release_with(move gate) { move _g: Gate => () }
+}
+
+priv fn seated(move seat: Seat) -> Took needs { std.sys.Fs, std.sys.Clock, Sched } {
+    std.sync.Shared.with(seat.gate) { g => g.arrive() }
+    let took = blocking(seat.log, seat.caller, seat.rounds)
+    seat.leave()
+    move took
+}
+
+/// The callers as OS threads. Returns when they started, how many started, and what they saw.
+priv fn threads(log: segment_log.SegmentLog, plan: Plan) -> (u64, u64, Took) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, Sched } {
+    let gate = std.sync.Shared.new(Gate.new())
+    let spawned = Vec.new_linear<std.sys.Thread<Took>>()
+    let all = Took.empty()
+    for caller in 0..plan.callers {
+        let seat = Seat { log: log.share(), gate: gate.share(), caller: caller, rounds: plan.rounds }
+        match move std.sys.Thread.spawn(move seat, std.sys.Thread.Options { stack_bytes: .Some(STACK) }, seated) {
+            .Ok(thread) => spawned.push_linear(move thread),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                std.sys.Stdio.eprintln("thread $caller of ${plan.callers} did not start: ${error.kind}")
+                arg.leave()
+                all.failed = true
+                break
+            },
+        }
+    }
+    let started = spawned.len_linear()
+    let began = std.sync.Shared.with(gate) { g => g.open(started) }
+    std.Vec.drain_with(move spawned) { move t: std.sys.Thread<Took> => all.add(std.sys.Thread.join(move t)) }
+    std.sync.Shared.release_with(move gate) { move _g: Gate => () }
+    (began, started, move all)
+}
+
+/// Fills the log until its key filter covers `sealed` segments. False when an append failed.
+priv fn fill(log: segment_log.SegmentLog, sealed: u64) -> bool needs { std.sys.Clock } {
+    let n: u64 = 0
+    while log.filtered_segments() < sealed {
+        let records: Vec<segment_log.NewRecord> = []
+        for _ in 0..1000 {
+            records.push(segment_log.NewRecord {
+                stream: b"fill"
+                expected: if n == 0 { .Empty } else { .At(n - 1) }
+                key: .Some(std.bytes.of_str("fill-$n"))
+                payload: Vec.filled(PAYLOAD, 0x61u8)
+            })
+            n += 1
+        }
+        let done = try { log.append(segment_log.Submit { records: move records })?.wait()?; true } catch {
+            segment_log.AppendError.Poisoned | segment_log.CommitError.Poisoned | segment_log.CommitError.Indeterminate => false,
+            _ => false,
+        }
+        if !done { return false }
+    }
+    true
+}
+
+/// Nearest rank: the smallest value that at least `percent` of them do not pass.
+priv fn at(sorted: [u64], percent: u64) -> u64 {
+    if sorted.is_empty() { 0 } else { sorted[(sorted.len() * percent + 99) / 100 - 1] }
+}
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 3) }
+
+priv fn open(dir: str, plan: Plan) -> segment_log.SegmentLog.Owner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { segment_log.OpenError } {
+    let options = segment_log.Options { roll_bytes: if plan.roll_bytes == 0 { segment_log.Options {}.roll_bytes } else { plan.roll_bytes } }
+    if plan.traced {
+        segment_log.SegmentLog.open_traced(dir, move options)?
+    } else {
+        segment_log.SegmentLog.open(dir, move options)?
+    }
+}
+
+/// Prints the result and returns whether every submit was answered as expected.
+priv fn report(log: segment_log.SegmentLog, plan: Plan, filled: u64, began: u64, started: u64, mut took: Took) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let durable = log.watermark() - filled
+    if took.failed {
+        std.sys.Stdio.eprintln("a caller failed; poison cause: ${log.poison_cause()}")
+        return false
+    }
+    took.ack_ns.sort_u64()
+    let elapsed = std.num.max(took.last - began, 1)
+    let rate = durable * 1_000_000_000 / elapsed
+    let how = if plan.threads { "threads" } else if plan.pipelined { "pipelined" } else if plan.tasks > 0 { "inbox" } else { "tasks" }
+    let os = if plan.threads { "$started" } else if plan.tasks > 0 { "${plan.tasks}" } else { "-" }
+    let sealed = log.filtered_segments()
+    std.sys.Stdio.write_out("callers=${plan.callers} mode=$how caller_threads=$os rounds=${plan.rounds} filled_records=$filled sealed_at_end=$sealed records=$durable seconds=${std.text.fmt_f64_fixed(elapsed.to_f64() / 1e9, 3)} records_per_s=$rate ack_p50_ms=${ms(at(took.ack_ns, 50))} ack_p99_ms=${ms(at(took.ack_ns, 99))} full_retries=${took.full} correctness_errors=${took.wrong} traced=${plan.traced}")?
+    if plan.traced {
+        let samples = log.take_samples()
+        let sizes = samples.map { s => s.submits }
+        sizes.sort()
+        let flushes = samples.map { s => s.flush_ns }
+        flushes.sort()
+        std.sys.Stdio.write_out(" group_p50=${at(sizes, 50)} group_max=${at(sizes, 100)} flush_p50_ms=${ms(at(flushes, 50))}")?
+    }
+    std.sys.Stdio.write_out("\n")?
+    durable == plan.callers * plan.rounds && took.wrong == 0
+}
+
+priv fn refused(log: segment_log.SegmentLog) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("the log could not be filled; poison cause: ${log.poison_cause()}")
+}
+
+priv fn run(dir: str, plan: Plan) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, Sched } fails { segment_log.OpenError, std.sys.IoError } {
+    let owner = open(dir, plan)?
+    if !fill(owner.log, plan.sealed) {
+        refused(owner.log)
+        owner.close()
+        return false
+    }
+    let _ = owner.log.take_samples()
+    let filled = owner.log.watermark()
+    let (began, started, took) = if plan.threads { threads(owner.log, plan) } else { tasks(owner.log, plan) }
+    let ok = try report(owner.log, plan, filled, began, started, mut took)
+    owner.close()
+    ok?
+}
+
+priv fn number(args: Vec<str>, i: u64) -> u64 {
+    if i < args.len() { (try std.num.parse_u64(args[i])).ok() ?? 0 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    let args: Vec<str> = []
+    let threads = false
+    let pipelined = false
+    let traced = false
+    let unknown = false
+    for a in std.os.args() {
+        if a == "--threads" { threads = true }
+        else if a == "--pipelined" { pipelined = true }
+        else if a == "--traced" { traced = true }
+        else if a.starts_with("--") { unknown = true }
+        else { args.push(a.clone()) }
+    }
+    let tasks = number(args, 3)
+    let plan = Plan {
+        callers: number(args, 1), rounds: number(args, 2),
+        tasks: if threads { 0 } else if pipelined && tasks == 0 { 4 } else { tasks },
+        roll_bytes: number(args, 4), sealed: number(args, 5),
+        threads: threads, pipelined: pipelined, traced: traced,
+    }
+    if unknown || args.len() < 3 || plan.callers == 0 || plan.rounds == 0 || (threads && pipelined) {
+        std.sys.Stdio.eprintln("usage: append DIR CALLERS ROUNDS [TASKS [ROLL_BYTES [SEALED]]] [--threads|--pipelined] [--traced]")
+        return 2
+    }
+    provide { std.tasks.PoolTasks, Sched } {
+        try { if run(args[0], plan)? { 0 } else { 1 } } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$kind $path"); 1 },
+            _ => { std.sys.Stdio.eprintln("cannot open a new log in ${args[0]}"); 1 },
+        }
+    }
+}

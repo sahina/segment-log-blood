@@ -1,0 +1,213 @@
+/// The workload of crosscheck/README.md, the options that describe it, and the check of its keys.
+/// `write` and `retry` share them.
+namespace segment_log_tools.workload
+
+pub struct Refused {
+    pub why: str
+}
+
+/// The log answered a retry with something else than what the rules say.
+pub struct Mismatch {
+    pub why: str
+}
+
+/// The workload's options.
+pub struct Params {
+    pub seed: u64
+    pub records: u64
+    pub streams: u64
+    pub payload_len: u64
+    pub keyed: bool
+    pub per_submit: u64
+}
+
+/// A command line: DIR, options with a number, and flags.
+pub struct Args {
+    pub dir: Option<str>
+    priv numbers: Map<str, u64>
+    priv flags: std.Set<str>
+}
+
+pub fn Args.parse(args: Vec<str>, valued: Vec<str>, flags: Vec<str>, usage: str) -> Args fails { Refused } {
+    let parsed = Args { dir: .None, numbers: Map.new(), flags: std.Set.new() }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if flags.contains(arg) {
+            let _ = parsed.flags.insert(move arg)
+        } else if valued.contains(arg) {
+            let value: Option<u64> = if i < args.len() { (try std.num.parse_u64(args[i])).ok() } else { .None }
+            let .Some(n) = value else { fail Refused { why: "$arg needs an unsigned number" } }
+            i += 1
+            if parsed.numbers.contains(arg) { fail Refused { why: "$arg is given twice" } }
+            parsed.numbers.insert(move arg, n)
+        } else if arg.starts_with("-") || parsed.dir is .Some(_) {
+            fail Refused { why: "unexpected argument $arg\n$usage" }
+        } else {
+            parsed.dir = .Some(move arg)
+        }
+    }
+    parsed
+}
+
+pub fn Args.flag(a: Args, name: str) -> bool { a.flags.contains(name) }
+
+pub fn Args.number(a: Args, name: str) -> Option<u64> { a.numbers.get_cloned(name) }
+
+pub fn Args.required(a: Args, name: str) -> u64 fails { Refused } {
+    a.number(name) ?? fail Refused { why: "$name is required" }
+}
+
+/// The workload's options, except `--records`, which is left at 0.
+pub fn Args.workload(a: Args) -> Params fails { Refused } {
+    let params = Params {
+        seed: a.required("--seed")?
+        records: 0
+        streams: a.required("--streams")?
+        payload_len: a.required("--payload-len")?
+        keyed: a.flag("--keyed")
+        per_submit: a.number("--per-submit") ?? 1
+    }
+    if params.streams == 0 || params.per_submit == 0 { fail Refused { why: "--streams and --per-submit must be at least 1" } }
+    // Larger than any group the log accepts, so refuse before allocating it.
+    if params.payload_len > 1_073_741_824 { fail Refused { why: "--payload-len is too large" } }
+    params
+}
+
+/// splitmix64.
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn payload(mut state: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    while out.len() < len {
+        let word = next(mut state)
+        for i in 0..std.num.min(len - out.len(), 8) { out.push((word >> (8 * i)).to_u8()) }
+    }
+    out
+}
+
+/// The workload, one submit after another.
+pub struct Workload {
+    priv state: u64
+    /// The next revision of each stream index that has a record.
+    priv revisions: Map<u64, u64>
+    pub offset: u64
+}
+
+pub fn new_workload(args: Params) -> Workload { Workload { state: args.seed, revisions: Map.new(), offset: 0 } }
+
+/// The next submit and the positions of its records, or `.None` at the end.
+pub fn next_submit(mut w: Workload, args: Params, most: u64) -> Option<(segment_log.Submit, Vec<segment_log.Position>)> {
+    if w.offset == args.records { return .None }
+    let records: Vec<segment_log.NewRecord> = []
+    let positions: Vec<segment_log.Position> = []
+    for _ in 0..std.num.min(most, args.records - w.offset) {
+        let stream = next(mut w.state) % args.streams
+        let revision = w.revisions.get_cloned(stream) ?? 0
+        w.revisions.insert(stream, revision + 1)
+        records.push(segment_log.NewRecord {
+            stream: std.bytes.of_str("stream-$stream")
+            expected: if revision == 0 { .Empty } else { .At(revision - 1) }
+            key: if args.keyed { .Some(std.bytes.of_str("key-${w.offset}")) } else { .None }
+            payload: payload(mut w.state, args.payload_len)
+        })
+        positions.push(segment_log.Position { offset: w.offset, revision })
+        w.offset += 1
+    }
+    .Some((segment_log.Submit { records: move records }, move positions))
+}
+
+pub fn answer(log: segment_log.SegmentLog, move submit: segment_log.Submit) -> Result<segment_log.Committed, segment_log.CommitError> needs { std.sys.Clock } fails { Refused } {
+    let pending = log.append(move submit) catch { e => fail Refused { why: "$e" } }
+    try pending.wait()
+}
+
+/// The count of segment files directly in `dir`.
+pub fn segment_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(dir)? { if entry.name.ends_with(".seg") { count += 1 } }
+    count
+}
+
+/// Opens the writer of a log that must already be there and unsealed. Opening recovers it.
+pub fn open_existing(dir: str, options: segment_log.Options) -> segment_log.SegmentLog.Owner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { Refused, std.sys.IoError } {
+    // A writer would create a log in a missing or empty directory.
+    if segment_count(dir)? == 0 { fail Refused { why: "$dir: no segment file, so not a log" } }
+    match try segment_log.LogReader.open(dir) {
+        .Ok(reader) => {
+            reader.close()
+            fail Refused { why: "$dir is sealed" }
+        },
+        .Err(.NotSealed) => {},
+        .Err(e) => fail Refused { why: "$e" },
+    }
+    open_log(dir, options)?
+}
+
+pub fn open_log(dir: str, options: segment_log.Options) -> segment_log.SegmentLog.Owner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { Refused } {
+    segment_log.SegmentLog.open(dir, options) catch { e => fail Refused { why: "$e" } }
+}
+
+/// As the referee words an answer.
+priv fn describe(got: Result<segment_log.Committed, segment_log.CommitError>) -> str {
+    match got {
+        .Ok(c) => {
+            let positions: Vec<str> = []
+            for p in c.records { positions.push("(${p.offset}, ${p.revision})") }
+            "deduplicated ${c.deduplicated} positions [${std.text.join(positions, ", ")}]"
+        },
+        .Err(.KeyConflict { index }) => "KeyConflict { index: $index }",
+        .Err(.PartialRetry) => "PartialRetry",
+        .Err(e) => "$e",
+    }
+}
+
+priv fn first_record(args: Params) -> segment_log.NewRecord fails { Refused } {
+    let w = new_workload(args)
+    let .Some(one) = next_submit(mut w, args, 1) else { fail Refused { why: "the workload has no record" } }
+    one.0.records[0].clone()
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The referee's `retry`, on the log that is still open. Nothing of it may append.
+pub fn retry_all(log: segment_log.SegmentLog, args: Params) needs { std.sys.Clock, std.sys.Stdio } fails { Refused, Mismatch, std.sys.IoError } {
+    let watermark = log.watermark()
+    let w = new_workload(args)
+    let submits: u64 = 0
+    while next_submit(mut w, args, args.per_submit) is .Some(one) {
+        let (submit, positions) = one
+        let want = segment_log.Committed { records: positions, deduplicated: true }
+        let got = answer(log, submit)?
+        let same = if got is .Ok(c) { c == want } else { false }
+        if !same || log.watermark() != watermark {
+            fail Mismatch { why: "mismatch in submit $submits (first record ${want.records[0].offset}): expected ${describe(.Ok(want))} watermark $watermark, got ${describe(got)} watermark ${log.watermark()}" }
+        }
+        submits += 1
+    }
+    say("retried $submits deduplicated $submits watermark $watermark")?
+
+    let changed = first_record(args)?
+    if changed.payload.is_empty() { changed.payload.push(0) } else { changed.payload[0] = changed.payload[0] ^ 1 }
+    let conflict = answer(log, segment_log.Submit { records: [move changed] })?
+    say("key-conflict ${describe(conflict)}")?
+    if !(conflict is .Err(.KeyConflict { index: 0 })) || log.watermark() != watermark {
+        fail Mismatch { why: "mismatch: expected KeyConflict { index: 0 } and watermark $watermark" }
+    }
+
+    // The workload has no such stream or key, so this record alone would be appended.
+    let fresh = segment_log.NewRecord { stream: b"crosscheck-partial", expected: .Empty, key: .Some(b"crosscheck-partial"), payload: [] }
+    let partial = answer(log, segment_log.Submit { records: [first_record(args)?, move fresh] })?
+    say("partial-retry ${describe(partial)}")?
+    if !(partial is .Err(.PartialRetry)) || log.watermark() != watermark {
+        fail Mismatch { why: "mismatch: expected PartialRetry and watermark $watermark" }
+    }
+}

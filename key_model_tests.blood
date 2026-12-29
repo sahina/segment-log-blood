@@ -1,0 +1,187 @@
+/// Random submits, whose keys are often used again, against a model that is a map from each key to its
+/// record. How the log groups the submits and where it rolls must not change an answer.
+namespace segment_log
+
+priv struct Known {
+    stream: str
+    payload: str
+    offset: u64
+    revision: u64
+}
+
+priv struct KeyModel {
+    keys: Map<str, Known>
+    /// Each stream's last revision.
+    heads: Map<str, u64>
+    /// Every record, in offset order.
+    payloads: Vec<str>
+}
+
+/// A record as the model sees it. No key is "".
+priv struct Drawn {
+    key: str
+    stream: str
+    payload: str
+    expected: ExpectedRevision
+}
+
+@overflow(wrap)
+priv fn draw(mut state: u64, below: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15
+    let z = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    (z ^ (z >> 31)) % below
+}
+
+/// One to three records. Most keys come with the same bytes each time, and most expectations are right
+/// for a submit that is new.
+priv fn draw_submit(m: KeyModel, mut state: u64) -> Vec<Drawn> {
+    let all: Vec<Drawn> = []
+    let heads = m.heads.clone()
+    for _ in 0..1 + draw(mut state, 3) {
+        let k = draw(mut state, 14)
+        let changed = draw(mut state, 12)
+        let stream = if changed == 0 { "s9" } else { "s${k % 4}" }
+        let payload = if changed == 1 { "other" } else { "p$k" }
+        let key = if k >= 12 { "" } else { "k$k" }
+        let head = heads.get_cloned(stream)
+        let expected: ExpectedRevision = if draw(mut state, 10) == 0 { .At(draw(mut state, 3)) } else if head is .Some(r) { .At(r) } else { .Empty }
+        heads.insert(stream.clone(), if head is .Some(r) { r + 1 } else { 0 })
+        all.push(Drawn { key, stream, payload, expected })
+    }
+    all
+}
+
+priv fn repeats(submit: Vec<Drawn>) -> bool {
+    for i in 0..submit.len() {
+        for j in 0..i { if submit[i].key != "" && submit[i].key == submit[j].key { return true } }
+    }
+    false
+}
+
+/// The answer that the rules give, and what it does to the model.
+priv fn judge(mut m: KeyModel, submit: Vec<Drawn>) -> Result<Committed, CommitError> {
+    let found: Vec<Position> = []
+    for i in 0..submit.len() {
+        let r: view Drawn = submit[i]
+        if m.keys.get_cloned(r.key) is .Some(old) {
+            if old.stream != r.stream || old.payload != r.payload { return .Err(.KeyConflict { index: i }) }
+            found.push(position(old.offset, old.revision))
+        }
+    }
+    if found.len() == submit.len() { return .Ok(Committed { records: found, deduplicated: true }) }
+    if found.len() > 0 { return .Err(.PartialRetry) }
+    let heads = m.heads.clone()
+    let positions: Vec<Position> = []
+    for i in 0..submit.len() {
+        let actual = heads.get_cloned(submit[i].stream)
+        let right = match submit[i].expected { .Empty => actual is .None, .At(r) => actual == Option.Some(r) }
+        if !right { return .Err(.WrongRevision { index: i, actual }) }
+        let revision = if actual is .Some(r) { r + 1 } else { 0 }
+        heads.insert(submit[i].stream.clone(), revision)
+        positions.push(position(m.payloads.len() + i, revision))
+    }
+    for i in 0..submit.len() {
+        let r: view Drawn = submit[i]
+        if r.key != "" { m.keys.insert(r.key.clone(), Known { stream: r.stream.clone(), payload: r.payload.clone(), offset: positions[i].offset, revision: positions[i].revision }) }
+        m.payloads.push(r.payload.clone())
+    }
+    m.heads = heads
+    .Ok(Committed { records: positions, deduplicated: false })
+}
+
+priv fn to_submit(submit: Vec<Drawn>) -> Submit {
+    let records: Vec<NewRecord> = []
+    for r in submit {
+        let key: Option<Vec<u8>> = if r.key == "" { .None } else { .Some(segment_log.testing.bytes(r.key)) }
+        records.push(NewRecord { stream: segment_log.testing.bytes(r.stream), expected: r.expected, key, payload: segment_log.testing.bytes(r.payload) })
+    }
+    Submit { records }
+}
+
+/// What a run met, so that a test can tell that it was not idle.
+@derive(Copy)
+priv struct Met {
+    appended: u64 = 0
+    matched: u64 = 0
+    conflicts: u64 = 0
+    partial: u64 = 0
+    repeated: u64 = 0
+}
+
+/// Queues a few submits at a time, so that some share a group.
+priv fn follow_model(log: SegmentLog, mut m: KeyModel, mut state: u64, batches: u64) -> Met needs { std.r#test.Asserts, std.sys.Clock } fails { AppendError, std.tasks.Cancelled } {
+    let met = Met {}
+    for _ in 0..batches {
+        let inbox = Completions.new()
+        defer inbox.close()
+        let want: Vec<Result<Committed, CommitError>> = []
+        for _ in 0..1 + draw(mut state, 5) {
+            let submit = draw_submit(m, mut state)
+            if repeats(submit) {
+                let refused = try { log.append(to_submit(submit))?.release(); false } catch { AppendError.Invalid(why) => why == "repeated key", _ => ? }
+                std.r#test.assert_msg(refused, "a repeated key was queued")
+                met.repeated += 1
+                continue
+            }
+            log.append_to(to_submit(submit), inbox, want.len())?
+            want.push(judge(mut m, submit))
+        }
+        let done: Vec<Completion> = []
+        while inbox.wait(mut done)? > 0 {}
+        assert done.len() == want.len()
+        for d in done {
+            std.r#test.assert_msg(d.result == want[d.token], "submit ${d.token} got ${word(d.result)}, not ${word(want[d.token])}")
+            match d.result {
+                .Ok(c) => if c.deduplicated { met.matched += 1 } else { met.appended += 1 },
+                .Err(.KeyConflict { .. }) => { met.conflicts += 1 },
+                .Err(.PartialRetry) => { met.partial += 1 },
+                .Err(_) => {},
+            }
+        }
+        assert log.watermark() == m.payloads.len()
+    }
+    met
+}
+
+priv fn check_against_model(log_filter: segment_log.engine.FilterBuild, seed: u64) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, std.tasks.Cancelled } {
+    let state = seed * 1000
+    let met = Met {}
+    for roll_bytes in [1u64, 130, 400, 1_000_000] {
+        let _ = std.sim.Disk.run(.Reset)?
+        // All keys apart, half of them with each hash, or all with one hash.
+        let key_hash_mask: u64 = [std.u64.MAX, std.u64.MAX, 1, 0][draw(mut state, 4)]
+        let keyed_records: u64 = [segment_log.codec.KEYED_RECORD_LIMIT, 3][draw(mut state, 2)]
+        let core = segment_log.engine.prepare("/log", Options { roll_bytes }, segment_log.engine.Limits { key_hash_mask, keyed_records, log_filter }, false)?
+        let m = KeyModel { keys: Map.new(), heads: Map.new(), payloads: [] }
+        drive(move core) { log =>
+            let one = follow_model(log, mut m, mut state, 12)?
+            met.appended += one.appended
+            met.matched += one.matched
+            met.conflicts += one.conflicts
+            met.partial += one.partial
+            met.repeated += one.repeated
+            assert log.poison_cause() is .None
+        }
+        let found = segment_log.testing.survey("/log")?
+        assert found.payloads == m.payloads && !repeats_a_key(found)
+        // The scan knows only the real hashes.
+        if key_hash_mask == std.u64.MAX { assert found.wrong is .None }
+    }
+    std.r#test.assert_msg(met.appended > 10 && met.matched > 5 && met.conflicts > 0 && met.partial > 5, "${met.appended} ${met.matched} ${met.conflicts} ${met.partial}")
+}
+
+@timeout(ms: 120_000)
+test "random submits with keys used again get the answers of a model, without the log's key filter" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { check_against_model(.Off, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "random submits with keys used again get the answers of a model, with the filter built at each roll" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { check_against_model(.Inline, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "random submits with keys used again get the answers of a model, with the filter built meanwhile" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { check_against_model(.Background, seed)? }
+}

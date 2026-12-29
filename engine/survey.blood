@@ -1,0 +1,759 @@
+/// What an open learns about a log before it changes a file or reads a record: the segments, their
+/// checks, the stream heads, and what the newest segment holds (rust: engine/survey.rs and
+/// engine/closing.rs). The sealed reader and the writer's open both use it. Nothing here writes,
+/// renames or locks: every file is opened for reads only.
+///
+/// A read of bytes that a file is known to hold never comes back short: that is an I/O error, never
+/// damage, because recovery cuts a file at damage (rust: ADR 0076).
+namespace segment_log.engine
+
+/// A segment with a successor, as its locator and footer describe it.
+@derive(Copy)
+pub struct SealedSummary {
+    pub base: u64
+    pub next: u64
+    pub filter_at: u64
+    pub footer_at: u64
+}
+
+pub struct Survey {
+    pub hash: KeyHash
+    /// Every record that open keeps. `newest.epoch_high` is the highest epoch found.
+    pub published: Published
+    /// The segments before the newest, oldest first.
+    pub sealed: Vec<SealedSummary>
+    /// The highest epoch that open keeps.
+    pub epoch: u64
+    /// The append time of the newest group that open keeps, or 0. The writer never stamps a lower one.
+    pub append_time: u64
+    /// Its format version may be older than this build's.
+    pub newest_header: segment_log.codec.Header
+    pub newest: SegmentScan
+    /// The closing run of the second-newest segment, which is not on disk. Its summary is the last in
+    /// `sealed`.
+    pub pending: Option<RebuiltRun>
+}
+
+pub struct RebuiltRun {
+    /// Where the segment's groups end, and the file's length.
+    pub start: u64
+    pub length: u64
+    pub run: RollRun
+    /// The keys in its filter.
+    pub keys: u64
+}
+
+/// What one segment holds, read frame by frame.
+pub struct SegmentScan {
+    /// Where the valid frames end. A torn closing run is not among them.
+    pub end: u64
+    pub ending: SegmentEnding
+    /// The bytes at the end that recovery writes again, and where they are: the whole closing run, or a
+    /// trailing close frame, or the last group's frame. Empty when there is only the header.
+    pub tail: std.bytes.Bytes
+    pub tail_at: u64
+    pub ends_with_close: bool
+    /// The append time of its last group.
+    pub time: Option<u64>
+    pub tails: std.SecureMap<Vec<u8>, Tail>
+    /// The body size of the footer that names `tails`.
+    pub footer_body: u64
+    pub keys: KeyMap
+}
+
+@derive(Copy)
+pub enum SegmentEnding {
+    /// The file ends after a group or a close frame.
+    Groups
+    /// Something at `end` is not the next valid frame.
+    Stopped
+    /// The closing runs start at `tail_at`.
+    Rolled { footer_at: u64 }
+    Sealed
+}
+
+/// Bytes of one file, read a window at a time, so that small frames share a read. The buffer is
+/// reused: a warm window costs no allocation.
+pub struct SealedFileWindow {
+    pub bytes: std.bytes.Bytes
+    /// The file position of `bytes`'s first byte.
+    pub start: u64
+    /// Which file the bytes are of, by the caller's numbering.
+    pub owner: u64
+    /// Grows with every read, so that a caller can tell whether `bytes` changed.
+    pub loads: u64
+}
+
+const SEALED_NO_OWNER: u64 = 18_446_744_073_709_551_615
+
+pub fn SealedFileWindow.new() -> SealedFileWindow {
+    SealedFileWindow { bytes: std.bytes.Bytes.new(), start: 0, owner: SEALED_NO_OWNER, loads: 0 }
+}
+
+/// Makes `need` bytes at `position` available, reading up to `ahead` but never past `limit`. The
+/// caller keeps `position + need <= limit`. Bytes already held from `position` on are kept, so a
+/// scan reads each byte once. False means that the file gave less than asked.
+pub fn SealedFileWindow.fill(mut w: SealedFileWindow, fd: std.os.Fd, owner: u64, position: u64, need: u64, ahead: u64, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.holds(owner, position, need) { return true }
+    let missing = w.make_room(owner, position, need, ahead, limit)
+    let got = std.sys.Fs.read_at(fd, missing.at, missing.len, mut w.bytes)?
+    w.filled(owner, position, got == missing.len)
+}
+
+/// Whether the window has the `need` bytes at `position` of file `owner`.
+pub fn SealedFileWindow.holds(w: SealedFileWindow, owner: u64, position: u64, need: u64) -> bool {
+    w.owner == owner && position >= w.start && position + need <= w.start + w.bytes.len()
+}
+
+/// What a file must add to the window's `bytes`.
+@derive(Copy)
+pub struct SealedMissing {
+    pub at: u64
+    pub len: u64
+}
+
+/// The first half of a `fill` that does not hold its bytes. The caller appends what is missing to
+/// `bytes` and then calls `filled`. Until then the window holds nothing.
+pub fn SealedFileWindow.make_room(mut w: SealedFileWindow, owner: u64, position: u64, need: u64, ahead: u64, limit: u64) -> SealedMissing {
+    let length = std.num.max(need, std.num.min(ahead, limit - position))
+    if w.owner == owner && position >= w.start && position <= w.start + w.bytes.len() { w.bytes.consume(position - w.start) } else { w.bytes.clear() }
+    let held = w.bytes.len()
+    w.bytes.reserve(length - held)
+    w.owner = SEALED_NO_OWNER
+    w.loads += 1
+    SealedMissing { at: position + held, len: length - held }
+}
+
+/// The second half. Returns `whole`: whether the file gave all that was missing.
+pub fn SealedFileWindow.filled(mut w: SealedFileWindow, owner: u64, position: u64, whole: bool) -> bool {
+    if whole {
+        w.start = position
+        w.owner = owner
+    }
+    whole
+}
+
+/// The `length` bytes at `position`, which `fill` made available.
+pub fn SealedFileWindow.at(w: SealedFileWindow, position: u64, length: u64) -> [u8] from { w } {
+    w.bytes.view_range(position - w.start, position - w.start + length)
+}
+
+/// Exactly `length` bytes at `position`, which the file is known to hold. A short read is an I/O
+/// error, never damage (rust: ADR 0076).
+pub fn read_known(fd: std.os.Fd, path: str, position: u64, length: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    into.reserve(length)
+    let got = std.sys.Fs.read_at(fd, position, length, mut into)?
+    if got != length { fail std.sys.IoError { kind: .UnexpectedEof, path: path.clone() } }
+}
+
+/// The frame at `position` that ends at or before `limit`, or false if its length does not fit.
+pub fn frame_before(fd: std.os.Fd, path: str, position: u64, limit: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = if limit > position { limit - position } else { 0u64 }
+    if left < segment_log.codec.ENVELOPE_LEN { return false }
+    read_known(fd, path, position, segment_log.codec.ENVELOPE_LEN, mut into)?
+    let body = std.bytes.load_u32_le(into.view_of(), 0).to_u64()
+    if body < segment_log.codec.BODY_HEADER_LEN || body > segment_log.codec.FRAME_BODY_LIMIT || segment_log.codec.ENVELOPE_LEN + body > left { return false }
+    read_known(fd, path, position, segment_log.codec.ENVELOPE_LEN + body, mut into)?
+    true
+}
+
+/// What the walk through the segments has kept so far.
+priv struct Kept {
+    log: segment_log.codec.LogId
+    hash: KeyHash
+    limits: Limits
+    map_key: std.crypto.SipKey
+    published: Published
+    /// The epoch that the next frame must not be lower than.
+    epoch: u64
+    /// The segment base and position of the newest group kept so far.
+    last_group: Option<(u64, u64)>
+}
+
+/// `next` is `stream_index`'s.
+priv fn set_head(mut heads: std.SecureMap<Vec<u8>, segment_log.StreamHead>, stream: [u8], head: segment_log.StreamHead, mut next: u64) {
+    match stream_index(heads, stream, mut next) {
+        .Some(i) => heads.with_value_mut(i) { mut h => h = head },
+        .None => heads.insert(std.slice.to_vec(stream), head),
+    }
+}
+
+/// The base offsets of the segment files directly in `dir`, ascending.
+pub fn segment_bases(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bases = Vec.new<u64>()
+    for entry in std.sys.Fs.list(dir)? {
+        if base_of(entry.name) is .Some(base) { bases.push(base) }
+    }
+    bases.sort_u64()
+    bases
+}
+
+/// The offset that a segment file's name gives: 20 digits and `.seg`.
+priv fn base_of(name: str) -> Option<u64> {
+    if name.len() != 24 || !name.ends_with(".seg") { return .None }
+    let base: u64 = 0
+    for i in 0..20u64 {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if base > (std.u64.MAX - digit) / 10 { return .None }
+        base = base * 10 + digit
+    }
+    .Some(base)
+}
+
+/// Whether the file holds no more than a header and that header's CRC is wrong: a segment whose
+/// creation a crash cut short.
+pub fn is_torn_header(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    let bytes = std.bytes.Bytes.new()
+    read_known(fd, path, 0, std.num.min(length, segment_log.codec.HEADER_LEN), mut bytes)?
+    let valid = bytes.len() == segment_log.codec.HEADER_LEN && std.hash.crc32c(bytes.view_range(0, 60)) == std.bytes.load_u32_le(bytes.view_of(), 60)
+    length <= segment_log.codec.HEADER_LEN && !valid
+}
+
+pub fn read_header(path: str, base: u64) -> segment_log.codec.Header needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, segment_log.codec.HEADER_LEN, mut bytes)?
+    match try segment_log.codec.decode_header(bytes.view_of()) {
+        .Ok(header) => {
+            if header.base_offset != base { fail .Corrupt { segment: base, position: 0 } }
+            header
+        },
+        .Err(e) => match e {
+            .Version { found } => fail .UnsupportedVersion(found),
+            _ => fail .Corrupt { segment: base, position: 0 },
+        },
+    }
+}
+
+/// What the locator and the footer of an older segment say, before it is held against the segments around it.
+pub struct Look {
+    next: u64
+    filter_at: u64
+    footer_at: u64
+    locator_at: u64
+    locator_epoch: u64
+    footer_epoch: u64
+    footer_next: u64
+    /// The footer's frame.
+    footer: std.bytes.Bytes
+    /// Whether each stream's last record is one of the segment's.
+    inside: bool
+    /// The position of the newest group, or 0 when the footer names no stream.
+    newest_group: u64
+}
+
+/// Reads an older segment's locator and the footer that it names, so that an open does not read the whole
+/// history. A bad byte is `Corrupt`: a sealed segment is never cut. `.None` when the footer is longer than
+/// `room`, which is not read then.
+pub fn look(path: str, base: u64, log: segment_log.codec.LogId, room: u64) -> Option<Look> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    let header_end = segment_log.codec.HEADER_LEN
+    let locator_len = segment_log.codec.LOCATOR_LEN
+    let locator_at = std.num.max(if length > locator_len { length - locator_len } else { 0u64 }, header_end)
+    if locator_at + locator_len != length { fail .Corrupt { segment: base, position: locator_at } }
+    let bytes = std.bytes.Bytes.new()
+    read_known(fd, path, locator_at, locator_len, mut bytes)?
+    let .Ok(locator) = try segment_log.codec.decode(log, bytes.view_of()) else { fail .Corrupt { segment: base, position: locator_at } }
+    let .Locator { footer_position: footer_at } = locator.body else { fail .Corrupt { segment: base, position: locator_at } }
+    let next = locator.base_offset
+    let locator_epoch = locator.epoch
+    let smallest = segment_log.codec.ENVELOPE_LEN + segment_log.codec.FOOTER_HEADER_LEN
+    let largest = segment_log.codec.ENVELOPE_LEN + segment_log.codec.FRAME_BODY_LIMIT
+    if footer_at > locator_at || footer_at < header_end || locator_at - footer_at < smallest || locator_at - footer_at > largest {
+        fail .Corrupt { segment: base, position: locator_at }
+    }
+    if locator_at - footer_at > room { return .None }
+    let footer_bytes = std.bytes.Bytes.new()
+    read_known(fd, path, footer_at, locator_at - footer_at, mut footer_bytes)?
+    let .Ok(frame) = try segment_log.codec.decode(log, footer_bytes.view_of()) else { fail .Corrupt { segment: base, position: footer_at } }
+    let .Footer(footer) = frame.body else { fail .Corrupt { segment: base, position: footer_at } }
+    let filter_at = footer.key_filter_position ?? 0
+    if filter_at <= header_end || filter_at >= footer_at { fail .Corrupt { segment: base, position: footer_at } }
+    let inside = true
+    let newest_group: u64 = 0
+    let at: u64 = 0
+    while at < footer.streams.len() {
+        let tail = segment_log.codec.next_tail(footer.streams, mut at)
+        if tail.last_offset < base || tail.last_offset >= next || tail.last_position < header_end || tail.last_position >= filter_at { inside = false }
+        newest_group = std.num.max(newest_group, tail.last_position)
+    }
+    let (footer_epoch, footer_next) = (frame.epoch, frame.base_offset)
+    .Some(Look { next, filter_at, footer_at, locator_at, locator_epoch, footer_epoch, footer_next, footer: move footer_bytes, inside, newest_group })
+}
+
+/// Holds an older segment against the ones before it and the first offset of the one after it, and keeps
+/// what it says.
+priv fn summarize(l: Look, base: u64, successor: u64, closes: bool, mut kept: Kept) -> SealedSummary fails { segment_log.OpenError } {
+    if l.footer_next != successor || l.next != successor { fail .Gap { segment: successor } }
+    if l.footer_epoch < kept.epoch { fail .Corrupt { segment: base, position: l.footer_at } }
+    if l.locator_epoch < l.footer_epoch { fail .Corrupt { segment: base, position: l.locator_at } }
+    if !l.inside { fail .Corrupt { segment: base, position: l.footer_at } }
+    let streams = l.footer.view_range(segment_log.codec.ENVELOPE_LEN + segment_log.codec.FOOTER_HEADER_LEN, l.footer.len())
+    let head: u64 = 0
+    let at: u64 = 0
+    while at < streams.len() {
+        let tail = segment_log.codec.next_tail(streams, mut at)
+        set_head(mut kept.published.heads, tail.stream, segment_log.StreamHead { revision: tail.last_revision, offset: tail.last_offset }, mut head)
+    }
+    // A footer with no stream names no group, so an earlier one stays the newest.
+    if l.newest_group > 0 { kept.last_group = Option.Some((base, l.newest_group)) }
+    kept.published.sealed.push(ReadSegment { base, next: successor, groups_end: l.filter_at, epoch_low: kept.epoch, epoch_high: l.footer_epoch, closes })
+    kept.published.watermark = successor
+    // The locator is the segment's last frame, and epochs never decrease in a segment.
+    kept.epoch = l.locator_epoch
+    SealedSummary { base, next: l.next, filter_at: l.filter_at, footer_at: l.footer_at }
+}
+
+/// Where a scan is in a segment's closing run.
+@derive(Copy)
+priv enum RunState {
+    Groups
+    Filter { start: u64, count: u64 }
+    Index { start: u64 }
+    Footer { start: u64, footer: u64 }
+    SealFooter { footer: u64 }
+    Seal { footer: u64 }
+}
+
+/// Where the scan stops if the frame at `at` does not belong: the start of an unfinished run.
+priv fn stop_at(state: RunState, at: u64) -> u64 {
+    match state {
+        .Groups => at,
+        .Filter { start, .. } => start,
+        .Index { start } => start,
+        .Footer { start, .. } => start,
+        .SealFooter { footer } => footer,
+        .Seal { footer } => footer,
+    }
+}
+
+/// What a frame of a closing run does to the scan.
+@derive(Copy)
+priv enum RunStep {
+    Goes(RunState)
+    /// The run is complete.
+    Rolls { start: u64, footer: u64 }
+    Seals { footer: u64 }
+    Stops
+}
+
+/// `at..end` is the frame, `length` the file's (rust: closing.rs, `RunState::step`).
+priv fn step(state: RunState, body: segment_log.codec.Body, at: u64, end: u64, length: u64) -> RunStep {
+    match state {
+        .Groups => match body {
+            .KeyFilter { count, .. } => .Goes(.Filter { start: at, count }),
+            .Footer(footer) => if footer.key_filter_position is .None { .Goes(.SealFooter { footer: at }) } else { .Stops },
+            _ => .Stops,
+        },
+        .Filter { start, count } => match body {
+            .KeyIndex { count: indexed, .. } => if indexed == count { .Goes(.Index { start }) } else { .Stops },
+            _ => .Stops,
+        },
+        .Index { start } => match body {
+            .Footer(footer) => if footer.key_filter_position == Option.Some(start) { .Goes(.Footer { start, footer: at }) } else { .Stops },
+            _ => .Stops,
+        },
+        .SealFooter { footer } => if body is .Seal { .Goes(.Seal { footer }) } else { .Stops },
+        .Footer { start, footer } => match body {
+            .Locator { footer_position } => if footer_position == footer && end == length { .Rolls { start, footer } } else { .Stops },
+            _ => .Stops,
+        },
+        .Seal { footer } => match body {
+            .Locator { footer_position } => if footer_position == footer && end == length { .Seals { footer } } else { .Stops },
+            _ => .Stops,
+        },
+    }
+}
+
+/// Whether `run` is the bytes of `parts`, one after another.
+priv fn is_run(run: [u8], parts: Vec<std.bytes.Bytes>) -> bool {
+    let at: u64 = 0
+    for part in parts {
+        if part.len() > run.len() - at || !std.slice.eq(run[at..at + part.len()], part.view_of()) { return false }
+        at += part.len()
+    }
+    at == run.len()
+}
+
+/// The entry of `stream` in a map, tried at `next` first. Groups and footers mostly name streams in the
+/// order in which the ones before them did, and a compare costs less than a hash. `next` moves on.
+priv fn stream_index<V>(map: std.SecureMap<Vec<u8>, V>, stream: [u8], mut next: u64) -> Option<u64> {
+    let streams = map.keys_view()
+    if next < streams.len() && std.slice.eq(streams[next], stream) {
+        next += 1
+        return .Some(next - 1)
+    }
+    let found = map.index_of_slice_opt(stream)
+    if found is .Some(i) { next = i + 1 }
+    found
+}
+
+/// Notes the records of the group at `position`. `hashes` is room for the hashes of its keys.
+priv fn add_group(mut scan: SegmentScan, group: segment_log.codec.Group, position: u64, mut hashes: Vec<u64>) {
+    hashes.clear()
+    let at: u64 = 0
+    let slots: u64 = 0
+    for _ in 0..group.count {
+        if segment_log.codec.next_entry(group.records, mut at).key is .Some(key) {
+            let (hash, slot) = scan.keys.look(key)
+            hashes.push(hash)
+            slots = slots ^ slot
+        }
+    }
+    let _ = std.u64.black_box(slots)
+    at = 0
+    let keyed: u64 = 0
+    let next: u64 = 0
+    for i in 0..group.count {
+        let entry = segment_log.codec.next_entry(group.records, mut at)
+        if entry.key is .Some(key) {
+            insert_hashed(mut scan.keys, hashes[keyed], key, KeyPlace { position: position.to_u32(), record: i.to_u32() })
+            keyed += 1
+        }
+        let tail = Tail { revision: entry.revision, offset: group.base_offset + i, position }
+        match stream_index(scan.tails, entry.stream, mut next) {
+            .Some(k) => scan.tails.with_value_mut(k) { mut t => t = tail },
+            .None => {
+                scan.footer_body += segment_log.codec.FOOTER_ENTRY_LEN + entry.stream.len()
+                scan.tails.insert(std.slice.to_vec(entry.stream), tail)
+            },
+        }
+    }
+}
+
+/// The share of a segment that a scan reads before it makes room for the keys of the rest.
+priv const SIZING_PART: u64 = 16
+
+/// Reads a segment frame by frame. Every frame's CRC is checked, and a complete closing run must be,
+/// byte for byte, the one that the groups before it give: no torn write leaves another one, so that is
+/// `Corrupt` and never cut (rust: ADR 0054).
+priv fn scan_segment(path: str, base: u64, closes: bool, mut kept: Kept) -> SegmentScan needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    kept.published.newest = ReadSegment { base, next: base, groups_end: segment_log.codec.HEADER_LEN, epoch_low: kept.epoch, epoch_high: kept.epoch, closes }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    // The roll size leaves room for the last group and the closing run below this position.
+    if length > std.u32.MAX.to_u64() { fail .Corrupt { segment: base, position: std.u32.MAX.to_u64() + 1 } }
+    let scan = SegmentScan {
+        end: segment_log.codec.HEADER_LEN
+        ending: .Stopped
+        tail: std.bytes.Bytes.new()
+        tail_at: 0
+        ends_with_close: false
+        time: .None
+        tails: std.SecureMap.with_key(kept.map_key)
+        footer_body: segment_log.codec.FOOTER_HEADER_LEN
+        keys: KeyMap.new(kept.map_key)
+    }
+    // The frames of the closing run so far.
+    let run = std.bytes.Bytes.new()
+    let hashes: Vec<u64> = []
+    let sized = false
+    let window = SealedFileWindow.new()
+    let ahead = kept.limits.read.window
+    let position = segment_log.codec.HEADER_LEN
+    let state: RunState = .Groups
+    let epoch = kept.epoch
+    loop {
+        if position == length && state is .Groups {
+            scan.ending = .Groups
+            break
+        }
+        let left = if length > position { length - position } else { 0u64 }
+        if left < segment_log.codec.ENVELOPE_LEN { break }
+        if !window.fill(fd, 0, position, segment_log.codec.ENVELOPE_LEN, ahead, length)? { fail std.sys.IoError { kind: .UnexpectedEof, path: path.clone() } }
+        let body = std.bytes.load_u32_le(window.at(position, 4), 0).to_u64()
+        if body < segment_log.codec.BODY_HEADER_LEN || body > segment_log.codec.FRAME_BODY_LIMIT || segment_log.codec.ENVELOPE_LEN + body > left { break }
+        let total = segment_log.codec.ENVELOPE_LEN + body
+        if !window.fill(fd, 0, position, total, ahead, length)? { fail std.sys.IoError { kind: .UnexpectedEof, path: path.clone() } }
+        let bytes = window.at(position, total)
+        let .Ok(frame) = try segment_log.codec.decode(kept.log, bytes) else { break }
+        if frame.base_offset != kept.published.watermark || frame.epoch < epoch { break }
+        epoch = frame.epoch
+        let next = position + total
+        if state is .Groups && (frame.body is .Group(_) || (closes && frame.body is .Close)) {
+            if frame.body is .Group(group) {
+                add_group(mut scan, group, position, mut hashes)
+                // Every writer keeps these limits, and no closing run could name more.
+                if scan.footer_body > kept.limits.footer_body || scan.keys.len() > kept.limits.keyed_records { fail .Corrupt { segment: base, position } }
+                publish_group(mut kept.published, position, next, group.base_offset + group.count)
+                kept.last_group = .Some((base, position))
+                scan.time = .Some(group.append_time)
+            }
+            // The first part of the segment tells how many keys the whole has, so that the map grows once more.
+            if !sized && position >= length / SIZING_PART {
+                sized = true
+                scan.keys.reserve(std.num.min(scan.keys.len() * length / next, kept.limits.keyed_records))
+            }
+            kept.epoch = epoch
+            scan.ends_with_close = frame.body is .Close
+            scan.tail.clear()
+            scan.tail.push_bytes(bytes)
+            scan.tail_at = position
+            position = next
+            continue
+        }
+        match step(state, frame.body, position, next, length) {
+            .Goes(after) => {
+                run.push_bytes(bytes)
+                state = after
+            },
+            .Rolls { start, footer } => {
+                run.push_bytes(bytes)
+                let entries = scan.keys.index_entries(kept.hash)
+                let RollRun { key_frames, filter_len: _, footer: footer_frame, locator } = roll_run(kept.log, base, epoch, kept.published.watermark, start, scan.tails, mut entries)
+                if !is_run(run.view_of(), [move key_frames, move footer_frame, move locator]) { fail .Corrupt { segment: base, position: start } }
+                scan.ending = .Rolled { footer_at: footer }
+                scan.tail_at = start
+            },
+            .Seals { footer } => {
+                run.push_bytes(bytes)
+                if !is_run(run.view_of(), seal_run(kept.log, epoch, kept.published.watermark, footer, scan.tails)) { fail .Corrupt { segment: base, position: footer } }
+                scan.ending = .Sealed
+                scan.tail_at = footer
+            },
+            .Stops => break,
+        }
+        position = next
+        if scan.ending is .Rolled { .. } || scan.ending is .Sealed {
+            kept.epoch = epoch
+            scan.tail = move run
+            break
+        }
+    }
+    scan.end = if scan.ending is .Stopped { stop_at(state, position) } else { position }
+    let head: u64 = 0
+    for i in 0..scan.tails.len() {
+        let tail = scan.tails.values_view()[i]
+        set_head(mut kept.published.heads, scan.tails.keys_view()[i], segment_log.StreamHead { revision: tail.revision, offset: tail.offset }, mut head)
+    }
+    kept.published.newest.epoch_high = kept.epoch
+    scan
+}
+
+/// Whether the bytes at a scan's stop were durable once, so that they are damage and not a torn write.
+priv fn is_damage(path: str, closes: bool, scan: SegmentScan, kept: Kept) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(scan.ending is .Stopped) { return false }
+    run_behind(path, kept.log, scan.end)? || proof_after(path, kept.log, closes, scan.end, kept.published.watermark)?
+}
+
+/// Whether a valid locator and footer lie behind a scan's stop, with the stop before that footer's
+/// closing run: then the bytes at the stop are damage, not a torn write.
+priv fn run_behind(path: str, log_id: segment_log.codec.LogId, at: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    if length < segment_log.codec.LOCATOR_LEN { return false }
+    let locator_at = length - segment_log.codec.LOCATOR_LEN
+    let bytes = std.bytes.Bytes.new()
+    read_known(fd, path, locator_at, segment_log.codec.LOCATOR_LEN, mut bytes)?
+    let footer_at: u64 = 0
+    match try segment_log.codec.decode(log_id, bytes.view_of()) {
+        .Ok(frame) => match frame.body {
+            .Locator { footer_position } => footer_at = footer_position,
+            _ => return false,
+        },
+        .Err(_) => return false,
+    }
+    let footer_bytes = std.bytes.Bytes.new()
+    if !frame_before(fd, path, footer_at, locator_at, mut footer_bytes)? { return false }
+    match try segment_log.codec.decode(log_id, footer_bytes.view_of()) {
+        .Ok(frame) => match frame.body {
+            .Footer(footer) => at < (footer.key_filter_position ?? footer_at),
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Whether some byte position after `at` starts a frame that proves the bytes at `at` durable: a
+/// group at `next` or later, or a close frame past `next`.
+priv fn proof_after(path: str, log_id: segment_log.codec.LogId, closes: bool, at: u64, next: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    let largest = segment_log.codec.ENVELOPE_LEN + segment_log.codec.FRAME_BODY_LIMIT
+    let window = SealedFileWindow.new()
+    let position = at + 1
+    while position + segment_log.codec.ENVELOPE_LEN <= length {
+        if !window.fill(fd, 0, position, std.num.min(largest, length - position), 2 * largest, length)? { fail std.sys.IoError { kind: .UnexpectedEof, path: path.clone() } }
+        let held = window.start + window.bytes.len()
+        // The window holds the whole frame of every position before `last`, however long that is. At the
+        // file's end, no frame is shorter than its two headers.
+        let last = if held < length { held - largest + 1 } else { length + 1 - std.num.min(length, segment_log.codec.ENVELOPE_LEN + segment_log.codec.BODY_HEADER_LEN) }
+        while position < last {
+            position = window.start + segment_log.codec.next_candidate(window.bytes.view_of(), position - window.start, last - window.start)
+            if position == last { break }
+            let need = std.num.min(largest, length - position)
+            let body = std.bytes.load_u32_le(window.at(position, 4), 0).to_u64()
+            // Cheap checks first, so that a CRC runs only for a plausible frame.
+            if body >= segment_log.codec.BODY_HEADER_LEN && body <= segment_log.codec.FRAME_BODY_LIMIT && segment_log.codec.ENVELOPE_LEN + body <= need {
+                let frame = window.at(position, segment_log.codec.ENVELOPE_LEN + body)
+                if segment_log.codec.proof_candidate(frame, next) {
+                    match try segment_log.codec.decode(log_id, frame) {
+                        .Ok(decoded) => match decoded.body {
+                            .Group(_) => return true,
+                            .Close => if closes { return true },
+                            _ => {},
+                        },
+                        .Err(_) => {},
+                    }
+                }
+            }
+            position += 1
+        }
+        if held == length { return false }
+    }
+    false
+}
+
+/// The second-newest segment may end in its groups, or in a closing run that a crash tore, because a
+/// writer writes that run after the next segment exists. Scans the segment and builds the run that the
+/// writer would have written (rust: survey.rs, `rebuild`). `.None` when the segment is not that case.
+priv fn rebuild(path: str, base: u64, successor: u64, closes: bool, newest_epoch: u64, mut kept: Kept) -> Option<RebuiltRun> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let scan = scan_segment(path, base, closes, mut kept)?
+    match scan.ending {
+        .Groups => {},
+        .Stopped => {
+            if run_behind(path, kept.log, scan.end)? { return .None }
+            if proof_after(path, kept.log, closes, scan.end, kept.published.watermark)? { fail .Corrupt { segment: base, position: scan.end } }
+        },
+        _ => return .None,
+    }
+    // A scan that stopped before the successor's first offset lost acknowledged records.
+    if kept.published.watermark != successor { fail .Gap { segment: successor } }
+    if kept.epoch > newest_epoch { return .None }
+    // The writer that created the newest segment also builds this run.
+    kept.epoch = newest_epoch
+    kept.published.newest.epoch_high = newest_epoch
+    let _ = publish_roll(mut kept.published, newest_epoch)
+    let entries = scan.keys.index_entries(kept.hash)
+    let run = roll_run(kept.log, base, newest_epoch, successor, scan.end, scan.tails, mut entries)
+    .Some(RebuiltRun { start: scan.end, length: file_length(path)?, run: move run, keys: entries.len() })
+}
+
+priv fn file_length(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.size(fd)?
+}
+
+/// The most older segments whose footers are in memory at once, for each thread that reads them.
+priv const LOOKS_EACH: u64 = 16
+
+/// Reads the log of the segments at `bases`, of which there is one at least, and checks it. `map_key`
+/// seeds the maps. `width` and `work` are `read_segments_of`'s.
+pub fn survey(dir: str, bases: [u64], limits: Limits, map_key: std.crypto.SipKey, width: u64, work: (move Vec<OpenJob>) -> Vec<OpenAnswer>) -> Survey needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let count = bases.len()
+    let paths = Vec.new<str>()
+    let named: Vec<SealedSummary> = []
+    for base in bases {
+        paths.push(segment_path(dir, base))
+        named.push(SealedSummary { base, next: 0, filter_at: 0, footer_at: 0 })
+    }
+    let OpenAnswer { headers, looks: _, keys: _, failure: bad_header } = read_segments_of(dir, .Headers, named, width, work)
+    if bad_header is .Some(e) { fail e }
+    let log = segment_log.codec.LogId.new(headers[0].log_id)
+    for i in 0..count {
+        if !std.bytes.eq(headers[i].log_id, log.bytes) { fail .LogIdMismatch { segment: bases[i] } }
+    }
+    // A writer never goes back a version, so the older header is the bad one.
+    for i in 1..count {
+        if headers[i].version < headers[i - 1].version { fail .Corrupt { segment: bases[i], position: 0 } }
+    }
+    let kept = Kept {
+        log
+        hash: KeyHash { log, mask: limits.key_hash_mask }
+        limits
+        map_key
+        published: Published { watermark: 0, heads: std.SecureMap.with_key(map_key), sealed: [], newest: empty_segment(0, 0), groups: [], sizes: [] }
+        epoch: 0
+        last_group: .None
+    }
+    let sealed: Vec<SealedSummary> = []
+    let pending: Option<RebuiltRun> = .None
+    let newest = count - 1
+    // The next older segments' looks, from segment `looked` on. One thread takes them one at a time.
+    let ahead = OpenAnswer { headers: [], looks: [], keys: [], failure: .None }
+    let looked: u64 = 0
+    let batch: u64 = if width == 1 { 1 } else { LOOKS_EACH * width }
+    for i in 0..newest {
+        let base = bases[i]
+        let successor = bases[i + 1]
+        if kept.published.watermark != base { fail .Gap { segment: base } }
+        kept.epoch = std.num.max(kept.epoch, headers[i].epoch)
+        let closes = headers[i].version >= segment_log.codec.CLOSE_VERSION
+        let damaged_at: Option<u64> = .None
+        if i == looked + ahead.looks.len() && ahead.failure is .None {
+            looked = i
+            let end = std.num.min(i + batch, newest)
+            ahead.looks.clear()
+            ahead = read_segments_of(dir, .Looks(log), named[i..end], width, work)
+            // Footers this long are read by one job from here on: what other jobs read would be lost.
+            if ahead.failure is .None && ahead.looks.len() < end - i { batch = ahead.looks.len() }
+        }
+        try { sealed.push(summarize(look_of(ahead, i - looked)?, base, successor, closes, mut kept)?) } catch {
+            segment_log.OpenError.Corrupt { segment, position } => {
+                if i + 1 != newest { fail segment_log.OpenError.Corrupt { segment, position } }
+                damaged_at = .Some(position)
+            },
+            _ => ?,
+        }
+        if damaged_at is .Some(position) {
+            let rebuilt = rebuild(paths[i], base, successor, closes, headers[newest].epoch, mut kept)?
+            let .Some(r) = rebuilt else { fail segment_log.OpenError.Corrupt { segment: base, position } }
+            sealed.push(SealedSummary { base, next: successor, filter_at: r.start, footer_at: r.start + r.run.key_frames.len() })
+            pending = .Some(move r)
+        }
+    }
+    let base = bases[newest]
+    if kept.published.watermark != base { fail .Gap { segment: base } }
+    kept.epoch = std.num.max(kept.epoch, headers[newest].epoch)
+    let closes = headers[newest].version >= segment_log.codec.CLOSE_VERSION
+    let earlier_group = kept.last_group
+    let scan = scan_segment(paths[newest], base, closes, mut kept)?
+    if is_damage(paths[newest], closes, scan, kept)? { fail .Corrupt { segment: base, position: scan.end } }
+    // A roll or seal first writes the pending run, so a closed newest segment rules it out.
+    if pending is .Some(r) && (scan.ending is .Rolled { .. } || scan.ending is .Sealed) { fail .Corrupt { segment: bases[newest - 1], position: r.start } }
+    let append_time: u64 = match scan.time {
+        .Some(time) => time,
+        // A newest segment with no group: the newest group ends a segment before it.
+        .None => match earlier_group {
+            .Some((segment, position)) => group_time(segment_path(dir, segment), log, segment, position)?,
+            .None => 0,
+        },
+    }
+    let Kept { log: _, hash, limits: _, map_key: _, published, epoch, last_group: _ } = move kept
+    Survey { hash, published: move published, sealed: move sealed, epoch, append_time, newest_header: headers[newest], newest: move scan, pending: move pending }
+}
+
+/// Look `n`, or the failure that came in its place.
+priv fn look_of(all: OpenAnswer, n: u64) -> view Look from { all } fails { segment_log.OpenError } {
+    if n == all.looks.len() && all.failure is .Some(e) { fail e.clone() }
+    all.looks[n]
+}
+
+/// The append time of the group at `position` of segment `segment`.
+priv fn group_time(path: str, log: segment_log.codec.LogId, segment: u64, position: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    let bytes = std.bytes.Bytes.new()
+    if !frame_before(fd, path, position, length, mut bytes)? { fail .Corrupt { segment, position } }
+    match try segment_log.codec.decode(log, bytes.view_of()) {
+        .Ok(frame) => match frame.body {
+            .Group(group) => group.append_time,
+            _ => fail .Corrupt { segment, position },
+        },
+        .Err(_) => fail .Corrupt { segment, position },
+    }
+}

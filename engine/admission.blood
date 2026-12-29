@@ -1,0 +1,126 @@
+/// What `append` checks and charges, on the caller's task (rust: engine.rs, `Admission`).
+/// Nothing here waits: a submit is queued or refused at once.
+namespace segment_log.engine
+
+/// One accepted submit. Linear through `reply`: `answer` or `refuse` must consume it.
+pub struct Request {
+    pub submit: segment_log.Submit
+    pub reply: Reply
+    pub charge: u64
+    /// When `append` queued it, on the monotonic clock. A group's linger runs from this instant of
+    /// its first submit.
+    pub admitted: u64
+}
+
+pub fn new_request(move submit: segment_log.Submit, charged: u64, move reply: Reply) -> Request needs { std.sys.Clock } {
+    Request { submit: move submit, reply: move reply, charge: charged, admitted: std.sys.Clock.now() }
+}
+
+/// Releases the byte reservation, then answers.
+pub fn answer(core: Core, mut out: Outbox, move r: Request, move with: Result<segment_log.Committed, segment_log.CommitError>) {
+    let Request { submit: _, reply, charge: bytes, admitted: _ } = move r
+    let _ = core.used.fetch_sub(bytes, .AcqRel)
+    out.add(move reply, move with)
+}
+
+/// Answers a request that was queued and that no writer will take (rust: reply.rs, `Drop`).
+pub fn abandon(mut out: Outbox, move r: Request) {
+    let Request { submit: _, reply, charge: _, admitted: _ } = move r
+    out.add(move reply, .Err(.Indeterminate))
+}
+
+/// Drops a request that never entered the queue.
+pub fn refuse(move r: Request) {
+    let Request { submit: _, reply, charge: _, admitted: _ } = move r
+    Reply.discard(move reply)
+}
+
+/// The admission charge: `REQUEST_CHARGE`, plus `RECORD_CHARGE` for each record, plus the bytes of
+/// its stream id, key and payload.
+///
+/// Rust charges its own struct sizes and each `Vec`'s capacity. Blood shows no capacity, so spare
+/// room in a caller's buffers is not counted. The two constants are round numbers that a test keeps
+/// at or above the real struct sizes, so the boundary does not move with the compiler.
+pub const REQUEST_CHARGE: u64 = 512
+pub const RECORD_CHARGE: u64 = 160
+
+/// The charge and the group body size that one submit alone needs.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub charge: u64
+    pub body: u64
+}
+
+pub fn measure(submit: segment_log.Submit) -> Size {
+    let n = submit.records.len()
+    let bytes: u64 = 0
+    for r in submit.records {
+        bytes += r.stream.len() + r.payload.len()
+        if r.key is .Some(k) { bytes += k.len() }
+    }
+    Size {
+        charge: REQUEST_CHARGE + n * RECORD_CHARGE + bytes
+        body: segment_log.codec.GROUP_HEADER_LEN + n * segment_log.codec.ENTRY_HEADER_LEN + bytes
+    }
+}
+
+priv fn validate(submit: segment_log.Submit) fails { segment_log.AppendError } {
+    if submit.records.is_empty() { fail .Invalid("empty submit") }
+    let keyed: Vec<u64> = []
+    for i in 0..submit.records.len() {
+        let stream = submit.records[i].stream.len()
+        if stream < 1 || stream > segment_log.codec.STREAM_LEN_MAX { fail .Invalid("stream length outside limits") }
+        if submit.records[i].key is .Some(k) {
+            if k.is_empty() || k.len() > segment_log.codec.KEY_LEN_MAX { fail .Invalid("key length outside limits") }
+            keyed.push(i)
+        }
+    }
+    // Sorted, so equal keys are neighbours. The keys are the caller's, so no unkeyed hash map.
+    keyed.sort_by { a, b => std.slice.cmp(key_of(submit, a), key_of(submit, b)) }
+    for i in 1..std.num.max(keyed.len(), 1) {
+        if std.slice.eq(key_of(submit, keyed[i - 1]), key_of(submit, keyed[i])) {
+            fail .Invalid("repeated key")
+        }
+    }
+}
+
+priv fn key_of(submit: segment_log.Submit, i: u64) -> [u8] from { submit } {
+    if submit.records[i].key is .Some(k) { k } else { [] }
+}
+
+/// Checks a submit and reserves its charge. The order of the checks is Rust's: a permanent refusal
+/// comes before a temporary one.
+pub fn reserve(core: Core, submit: segment_log.Submit) -> u64 fails { segment_log.AppendError } {
+    validate(submit)?
+    let size = measure(submit)
+    let budget = core.options.pending_byte_budget
+    if size.body > core.options.group_byte_cap || size.charge > budget { fail .TooLarge }
+    if is_poisoned(core) { fail .Poisoned }
+    if core.stop.load(.Acquire) != RUNNING { fail .Sealed }
+    // Not `fetch_add` and undo: that would refuse a second caller for bytes that are given back.
+    loop (seen: u64 = core.used.load(.Acquire)) {
+        if size.charge > budget - seen { fail .Full }
+        let (found, stored) = core.used.compare_exchange(seen, seen + size.charge, .AcqRel, .Acquire)
+        if stored { break size.charge }
+        continue(found)
+    }
+}
+
+/// Queues the reserved request in `item` and leaves `.None` there. A refusal gives the reservation
+/// back. (`item` is a slot because the closure of `Shared.with` cannot move what it captures.)
+pub fn enqueue(core: Core, mut item: Option<Request>) fails { segment_log.AppendError } {
+    let taken = std.mem.replace(mut item, Option.None)
+    let .Some(request) = taken else { return }
+    let charged = request.charge
+    let sent = core.queue.try_send(move request)
+    match move sent {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = core.used.fetch_sub(charged, .AcqRel)
+            match move e {
+                .Full(r) => { refuse(move r); fail .Full },
+                .Closed(r) => { refuse(move r); if is_poisoned(core) { fail .Poisoned } else { fail .Sealed } },
+            }
+        },
+    }
+}

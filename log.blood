@@ -1,0 +1,455 @@
+/// The log itself: open, append, wait, seal, close (rust: engine.rs `SegmentLog`, reply.rs `Pending`).
+///
+///     let owner = segment_log.SegmentLog.open("data", segment_log.Options {})?
+///     defer owner.close()
+///     let log: view segment_log.SegmentLog = owner.log
+///     let done = log.append(submit)?.wait()?
+///
+/// Any number of tasks can borrow `log` at once. A thread cannot borrow it, so it gets a handle of its
+/// own:
+///
+///     let started = std.sys.Thread.spawn(owner.log.share()) { move log =>
+///         let kept = try { log.append(submit())?.wait()?; true } catch { _ => false }
+///         log.release()
+///         kept
+///     }
+///
+/// `owner.close()` does not wait for the handles. It ends the log for all of them.
+namespace segment_log
+
+/// A handle to an open log, and what callers use. It holds no thread, so code written against it also
+/// runs under `scoped` on a simulated disk.
+///
+/// `share` makes another one. All handles are equal: calls through different ones meet only where calls
+/// through one do. After `Owner.close`, or the end of `scoped`, a handle that is left stays safe to use.
+/// `append` and `append_to` then fail `Sealed`, and `seal` and every read fail `Closed`. On a poisoned log
+/// the first three fail `Poisoned`, and a submit that could never be taken is still told so. `watermark`,
+/// `stream_head` and `poison_cause` go on to answer with the log's last state. A `Pending` from before
+/// keeps its answer.
+pub struct SegmentLog {
+    priv core: std.sync.Shared<segment_log.engine.Core>
+}
+
+/// An open log and the threads that write it. `close` must consume it; the compiler refuses a
+/// program that forgets.
+pub struct SegmentLog.Owner {
+    pub log: SegmentLog
+    /// The log that the threads write. `log` is the caller's to replace.
+    priv core: std.sync.Shared<segment_log.engine.Core>
+    priv writer: std.sys.Thread<()>
+    priv sealer: std.sys.Thread<()>
+    /// `.None` when there was no thread for it. Then lookups of new keys are slower.
+    priv builder: Option<std.sys.Thread<()>>
+}
+
+/// Creates or opens the log in `dir`, takes its lock, and starts its writer, its sealer and the
+/// builder of its key filter, each on a thread of its own. The threads are outside the task pool, so blocked callers can never keep the
+/// writer from running.
+pub fn SegmentLog.open(dir: str, move options: Options) -> SegmentLog.Owner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { OpenError } {
+    start(dir, move options, false)?
+}
+
+/// `open`, and it keeps each group's size and flush time for `take_samples`. For the benchmark.
+pub fn SegmentLog.open_traced(dir: str, move options: Options) -> SegmentLog.Owner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { OpenError } {
+    start(dir, move options, true)?
+}
+
+priv fn start(dir: str, move options: Options, traced: bool) -> SegmentLog.Owner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { OpenError } {
+    let core = std.sync.Shared.new(segment_log.engine.prepare_with(dir, move options, segment_log.engine.Limits {}, traced, OPEN_THREADS) { move jobs => run_in_threads(move jobs) }?)
+    let second = std.sys.Thread.spawn(core.share(), std.sys.Thread.Options { name: .Some("segment-log-sealer") }) { move mine =>
+        std.sync.Shared.with(mine) { c => segment_log.engine.run_sealer(c) }
+        release_core(move mine)
+    }
+    let sealer = match move second {
+        .Ok(sealer) => move sealer,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            release_core(move arg)
+            release_core(move core)
+            fail .Io(move error)
+        },
+    }
+    let spawned = std.sys.Thread.spawn(core.share(), std.sys.Thread.Options { name: .Some("segment-log") }) { move mine =>
+        std.sync.Shared.with(mine) { c => segment_log.engine.run(c) }
+        release_core(move mine)
+    }
+    match move spawned {
+        .Ok(writer) => {
+            let builder = start_builder(core)
+            SegmentLog.Owner { log: SegmentLog { core: core.share() }, core: move core, writer: move writer, sealer: move sealer, builder: move builder }
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            release_core(move arg)
+            std.sync.Shared.with(core) { c => c.sealer.quit() }
+            std.sys.Thread.join(move sealer)
+            release_core(move core)
+            fail .Io(move error)
+        },
+    }
+}
+
+/// How many threads an open reads its segments on, the caller's among them.
+priv const OPEN_THREADS: u64 = 8
+
+/// A job of an open, on a thread or done.
+priv linear enum Started {
+    Running(std.sys.Thread<segment_log.engine.OpenAnswer>)
+    Done(segment_log.engine.OpenAnswer)
+}
+
+/// Runs the first job on the caller's thread and each other one on its own. All of them have ended when it
+/// returns. A job that gets no thread runs on the caller's too.
+priv fn run_in_threads(move jobs: Vec<segment_log.engine.OpenJob>) -> Vec<segment_log.engine.OpenAnswer> needs { std.sys.Fs, std.sys.Threads } {
+    let started = Vec.new_linear<Started>()
+    let own: Option<segment_log.engine.OpenJob> = .None
+    for job in move jobs {
+        if own is .None {
+            own = .Some(move job)
+            continue
+        }
+        let thread = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("segment-log-open") }) { move mine => mine.run() }
+        started.push_linear(match move thread {
+            .Ok(running) => Started.Running(move running),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                Started.Done(arg.run())
+            },
+        })
+    }
+    let answers: Vec<segment_log.engine.OpenAnswer> = []
+    if own is .Some(job) { answers.push(job.run()) }
+    std.Vec.drain_with(move started) { move one: Started =>
+        answers.push(match move one { .Running(thread) => std.sys.Thread.join(move thread), .Done(answer) => move answer })
+    }
+    answers
+}
+
+priv fn start_builder(core: std.sync.Shared<segment_log.engine.Core>) -> Option<std.sys.Thread<()>> needs { std.sys.Fs, std.sys.Threads } {
+    let third = std.sys.Thread.spawn(core.share(), std.sys.Thread.Options { name: .Some("segment-log-keys") }) { move mine =>
+        std.sync.Shared.with(mine) { c => segment_log.engine.run_builder(c) }
+        release_core(move mine)
+    }
+    match move third {
+        .Ok(builder) => .Some(move builder),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            // Nobody adds a segment to a builder that has ended.
+            std.sync.Shared.with(arg) { c => c.builder.quit() }
+            release_core(move arg)
+            .None
+        },
+    }
+}
+
+/// Runs `body` with an open log whose writer, sealer and builder are tasks of this scope, then closes the
+/// log. The writer, the format and every rule are those of `open`. Use it where a thread cannot go: tests on
+/// `std.sys.SimFs`, or the VM's seeded scheduler. It fails like `open`, or with `body`'s failure.
+///
+/// The writer and the sealer hold two of the pool's carriers from before `body` starts, so callers that
+/// `body` forks cannot starve them. The builder takes a third once one is free. It needs real tasks or the VM: a native `Tasks.Deterministic` runs forks
+/// inline and never returns from this one.
+// `@inline` lets `body` use `?`, `assert` and services that are not shareable: without it the
+// checker treats any closure given to a function that needs `Tasks` as parallel work.
+@inline
+pub fn SegmentLog.scoped<R>(dir: str, move options: Options, body: SegmentLog -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OpenError, E } {
+    let log = new_log(segment_log.engine.prepare(dir, move options, segment_log.engine.Limits {}, false)?)
+    defer release_log(move log)
+    scope {
+        let sealer = fork { run_sealer(log) }
+        let writer = fork { run_writer(log) }
+        let builder = fork { run_builder(log) }
+        defer {
+            stop_log(log)
+            std.tasks.Task.join_ok(move writer)
+            std.tasks.Task.join_ok(move sealer)
+            std.tasks.Task.join_ok(move builder)
+        }
+        await_running(log)
+        body(log)?
+    }
+}
+
+// The steps of `scoped`. `drive` in roll_tests.blood runs them for a log with other limits, because a
+// body that can fail does not pass through two `@inline` functions.
+priv fn new_log(move core: segment_log.engine.Core) -> SegmentLog { SegmentLog { core: std.sync.Shared.new(move core) } }
+
+priv fn run_writer(log: SegmentLog) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with(log.core) { c => segment_log.engine.run(c) }
+}
+
+priv fn run_sealer(log: SegmentLog) needs { std.sys.Fs } {
+    std.sync.Shared.with(log.core) { c => segment_log.engine.run_sealer(c) }
+}
+
+priv fn run_builder(log: SegmentLog) needs { std.sys.Fs } {
+    std.sync.Shared.with(log.core) { c => segment_log.engine.run_builder(c) }
+}
+
+priv fn stop_log(log: SegmentLog) {
+    std.sync.Shared.with(log.core) { c => segment_log.engine.stop(c, segment_log.engine.CLOSING) }
+}
+
+priv fn await_running(log: SegmentLog) {
+    std.sync.Shared.with(log.core) { c =>
+        segment_log.engine.await_flag(c.sealer.started)
+        segment_log.engine.await_flag(c.started)
+    }
+}
+
+priv fn release_core(move core: std.sync.Shared<segment_log.engine.Core>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move core) { move c: segment_log.engine.Core => segment_log.engine.free(move c) }
+}
+
+/// Ends the log for every handle, once its writer, sealer and builder have ended. Then drops this one.
+priv fn release_log(move log: SegmentLog) needs { std.sys.Fs } {
+    std.sync.Shared.with(log.core) { c => segment_log.engine.shut(c) }
+    log.release()
+}
+
+/// Another handle to the same log. It is owned, so it can move into a `std.sys.Thread` or a channel, and
+/// outlive the borrow that it came from. A `fork` cannot capture an owned handle: call `share` inside it,
+/// or send the handle over a channel. A handle keeps the log's memory, not the log: the owner can close
+/// the log at any time.
+pub fn SegmentLog.share(log: SegmentLog) -> SegmentLog { SegmentLog { core: log.core.share() } }
+
+/// Gives up a handle from `share`. The compiler refuses a program that forgets it. It waits for nobody
+/// and does not close the log; the last handle of a closed log frees the memory. (Freeing a log needs
+/// `Fs` in its type, but a closed log has no file left.)
+pub fn SegmentLog.release(move log: SegmentLog) needs { std.sys.Fs } {
+    let SegmentLog { core } = move log
+    release_core(move core)
+}
+
+/// Stops admission, waits until the queued submits are durable and answered, writes the close frame,
+/// ends the log's threads, closes its files and releases the lock. An unsealed log stays unsealed. This is
+/// Rust's `Drop`: a failure to write the close frame is not reported, and it costs no acknowledged record.
+///
+/// Rust's log ends with its last handle. This one ends here, whatever handles are left. It waits for
+/// reads that are under way, because they use the files, and for nothing else that a handle does.
+pub fn SegmentLog.Owner.close(move owner: SegmentLog.Owner) needs { std.sys.Fs } {
+    let SegmentLog.Owner { log, core, writer, sealer, builder } = move owner
+    log.release()
+    let own = SegmentLog { core: move core }
+    stop_log(own)
+    std.sys.Thread.join(move writer)
+    std.sys.Thread.join(move sealer)
+    match move builder { .Some(b) => std.sys.Thread.join(move b), .None => {} }
+    release_log(move own)
+}
+
+/// Queues a submit and returns at once. It never waits for room: a full queue is `Full`.
+pub fn SegmentLog.append(log: SegmentLog, move submit: Submit) -> Pending needs { std.sys.Clock } fails { AppendError } {
+    let charged = reserve(log, submit)?
+    let slot = segment_log.engine.new_slot()
+    errdefer segment_log.engine.free_slot(move slot)
+    enqueue(log, segment_log.engine.new_request(move submit, charged, segment_log.engine.one(slot.share())))?
+    Pending { slot: move slot }
+}
+
+/// Queues a submit whose answer goes to `inbox` as a `Completion` with this `token`. One task can
+/// keep thousands of submits in flight this way.
+pub fn SegmentLog.append_to(log: SegmentLog, move submit: Submit, inbox: Completions, token: u64) needs { std.sys.Clock } fails { AppendError } {
+    let charged = reserve(log, submit)?
+    // Before the queue, so that the answer cannot come first.
+    let _ = inbox.in_flight.fetch_add(1, .AcqRel)
+    errdefer withdraw(inbox)
+    enqueue(log, segment_log.engine.new_request(move submit, charged, segment_log.engine.inbox(inbox.id, token, inbox.keep.share())))?
+}
+
+/// Takes back a submit that was not queued. Its count may already have put a waiting task to sleep,
+/// so an empty batch wakes that task to look again.
+priv fn withdraw(inbox: Completions) {
+    let _ = inbox.in_flight.fetch_sub(1, .AcqRel)
+    let _ = inbox.keep.send([])
+}
+
+priv fn reserve(log: SegmentLog, submit: Submit) -> u64 fails { AppendError } {
+    let charged: Result<u64, AppendError> = std.sync.Shared.with(log.core) { c => try segment_log.engine.reserve(c, submit) }
+    charged?
+}
+
+priv fn enqueue(log: SegmentLog, move request: segment_log.engine.Request) fails { AppendError } {
+    let item = Option.Some(move request)
+    let queued: Result<(), AppendError> = std.sync.Shared.with(log.core) { c => try segment_log.engine.enqueue(c, mut item) }
+    // A refused request is already gone; `item` is `.None` by now.
+    match move item {
+        .Some(r) => segment_log.engine.refuse(move r),
+        .None => {},
+    }
+    queued?
+}
+
+/// Stops admission, commits what is queued and seals the log. From the start of the call other
+/// callers' `append` fails `Sealed`. A second call succeeds again, until the log is closed.
+pub fn SegmentLog.seal(log: SegmentLog) fails { SealError } {
+    let closed = std.sync.Shared.with(log.core) { c => c.reads.is_shut() }
+    let (poisoned, sealed) = std.sync.Shared.with(log.core) { c =>
+        segment_log.engine.stop(c, segment_log.engine.SEALING)
+        segment_log.engine.await_flag(c.ended)
+        (segment_log.engine.is_poisoned(c), c.stop.load(.Acquire) == segment_log.engine.SEALING)
+    }
+    if poisoned { fail .Poisoned }
+    if closed || !sealed { fail .Closed }
+}
+
+/// Why the writer stopped, or `.None` while it has not failed.
+pub fn SegmentLog.poison_cause(log: SegmentLog) -> Option<PoisonCause> {
+    std.sync.Shared.with(log.core) { c => c.cause.with { mut cause => cause } }
+}
+
+/// The offset just past the last durable record.
+pub fn SegmentLog.watermark(log: SegmentLog) -> u64 {
+    std.sync.Shared.with(log.core) { c => c.published.with { mut p => p.watermark } }
+}
+
+/// The latest durable revision and offset of one stream.
+pub fn SegmentLog.stream_head(log: SegmentLog, stream: [u8]) -> Option<StreamHead> {
+    std.sync.Shared.with(log.core) { c =>
+        c.published.with { mut p =>
+            match p.heads.index_of_slice_opt(stream) {
+                .Some(i) => .Some(p.heads.values_view()[i]),
+                .None => .None,
+            }
+        }
+    }
+}
+
+/// Fills `batch` with the durable records from offset `from`: at most `max`, with at most
+/// `max_bytes` of stream ids, keys and payloads, but always one record when one exists. It is empty
+/// at and past the watermark. Pass `std.u64.MAX` for no byte limit. Any number of tasks can read at
+/// once, while the log appends and also after it was sealed or poisoned. Once it was closed, a read
+/// fails `Closed` and leaves the batch empty.
+pub fn SegmentLog.read_into(log: SegmentLog, from: u64, max: u64, max_bytes: u64, mut batch: ReadBatch) needs { std.sys.Fs } fails { ReadError } {
+    let done: Result<(), ReadError> = std.sync.Shared.with(log.core) { c =>
+        if c.reads.enter() {
+            let got = try segment_log.engine.read_live(c, from, max, max_bytes, mut batch.buffer)
+            c.reads.leave()
+            got
+        } else {
+            batch.buffer.clear()
+            Result<(), ReadError>.Err(.Closed)
+        }
+    }
+    done?
+}
+
+pub fn SegmentLog.read(log: SegmentLog, from: u64, max: u64) -> Vec<Record> needs { std.sys.Fs } fails { ReadError } {
+    log.read_within(from, max, std.u64.MAX)?
+}
+
+/// As `read_into`, returning records that own their bytes.
+pub fn SegmentLog.read_within(log: SegmentLog, from: u64, max: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { ReadError } {
+    let out = segment_log.engine.OwnedRecords { records: Vec.new<Record>() }
+    let done: Result<(), ReadError> = std.sync.Shared.with(log.core) { c =>
+        if c.reads.enter() {
+            let got = try segment_log.engine.read_live(c, from, max, max_bytes, mut out)
+            c.reads.leave()
+            got
+        } else {
+            Result<(), ReadError>.Err(.Closed)
+        }
+    }
+    done?
+    let segment_log.engine.OwnedRecords { records } = move out
+    records
+}
+
+/// How many rolled segments the log-wide key filter covers. For the benchmark.
+pub fn SegmentLog.filtered_segments(log: SegmentLog) -> u64 {
+    std.sync.Shared.with(log.core) { c => c.builder.covered() }
+}
+
+/// Empties the samples of a log from `open_traced`.
+pub fn SegmentLog.take_samples(log: SegmentLog) -> Vec<segment_log.engine.GroupSample> {
+    let out: Vec<segment_log.engine.GroupSample> = []
+    std.sync.Shared.with(log.core) { c =>
+        c.samples.with { mut samples => std.mem.swap(mut samples, mut out) }
+    }
+    out
+}
+
+/// One submit's answer to come. Consume it with `wait`, `try_wait` or `release`.
+pub struct Pending {
+    priv slot: std.sync.Shared<segment_log.engine.Slot>
+}
+
+/// Blocks until the writer answers. It holds its task's carrier thread; for many submits at once
+/// use `append_to`. Cancelling the task's scope does not end the wait: the writer always answers.
+pub fn Pending.wait(move p: Pending) -> Committed fails { CommitError } {
+    let Pending { slot } = move p
+    segment_log.engine.slot_wait(slot)
+    let answer = segment_log.engine.slot_answer(slot)
+    segment_log.engine.free_slot(move slot)
+    // The flag is set after the answer, so `.None` cannot happen.
+    (move answer ?? Result.Err(.Indeterminate))?
+}
+
+/// The answer if the writer has given it, or the handle back.
+pub fn Pending.try_wait(move p: Pending) -> Result<Result<Committed, CommitError>, Pending> {
+    match segment_log.engine.slot_answer(p.slot) {
+        .Some(answer) => {
+            p.release()
+            .Ok(answer)
+        },
+        .None => .Err(move p),
+    }
+}
+
+/// Gives up on the answer. The submit itself goes on and keeps its budget until it is answered.
+pub fn Pending.release(move p: Pending) {
+    let Pending { slot } = move p
+    segment_log.engine.free_slot(move slot)
+}
+
+/// An inbox for the answers of many submits. Any task can append to it; one task waits on it.
+pub struct Completions {
+    priv id: u64
+    priv inbox: std.sync.Channel<Vec<Completion>>
+    /// Releasing a channel's last sink closes it, so the inbox keeps one.
+    priv keep: std.sync.Sink<Vec<Completion>>
+    priv in_flight: std.sync.Atomic<u64>
+}
+
+pub fn Completions.new() -> Completions {
+    let inbox = std.sync.Channel.new<Vec<Completion>>(0)
+    let keep = inbox.sink()
+    Completions { id: std.sync.next_unique_id(), inbox: move inbox, keep: move keep, in_flight: std.sync.Atomic.new(0u64) }
+}
+
+/// Submits sent to this inbox whose answers nobody has read yet.
+pub fn Completions.in_flight(c: Completions) -> u64 { c.in_flight.load(.Acquire) }
+
+/// Waits for answers and adds every one that is ready to `out`. Returns how many; 0 at once when
+/// nothing is in flight. Fails when the calling task's scope is cancelled.
+pub fn Completions.wait(c: Completions, mut out: Vec<Completion>) -> u64 fails { std.tasks.Cancelled } {
+    loop {
+        let ready = c.poll(mut out)
+        if ready > 0 || c.in_flight() == 0 { return ready }
+        let first = try { c.inbox.recv()? } catch { std.sync.ChannelClosed {} => fail std.tasks.Cancelled {} }
+        // An empty batch is only a wake-up (`withdraw`).
+        let got = accept(c, mut out, move first) + c.poll(mut out)
+        if got > 0 { return got }
+    }
+}
+
+/// `wait` without waiting.
+pub fn Completions.poll(c: Completions, mut out: Vec<Completion>) -> u64 {
+    let got: u64 = 0
+    while c.inbox.try_recv().ok() is .Some(batch) { got += accept(c, mut out, batch) }
+    got
+}
+
+priv fn accept(c: Completions, mut out: Vec<Completion>, move batch: Vec<Completion>) -> u64 {
+    let n = batch.len()
+    let _ = c.in_flight.fetch_sub(n, .AcqRel)
+    out.append_move(move batch)
+    n
+}
+
+/// Drops the inbox. Submits still in flight go on; nobody hears their answers.
+pub fn Completions.close(move c: Completions) {
+    let Completions { id: _, inbox, keep, in_flight: _ } = move c
+    std.sync.Sink.release(move keep)
+    std.sync.Channel.release(move inbox)
+}

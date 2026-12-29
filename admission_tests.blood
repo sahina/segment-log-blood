@@ -1,0 +1,270 @@
+/// What `append` refuses, in which order, and how long it holds a submit's bytes (rust:
+/// acceptance/admission.rs, seal/admission.rs, durable_keys.rs, pending_keys.rs).
+namespace segment_log
+
+/// What `append` says to a submit of these records: "taken" or the refusal.
+priv fn says(log: SegmentLog, move records: Vec<NewRecord>) -> str needs { std.sys.Clock } {
+    try { log.append(Submit { records: move records })?.release(); "taken" } catch {
+        AppendError.Full => "full",
+        AppendError.TooLarge => "too large",
+        AppendError.Invalid(why) => why.clone(),
+        AppendError.Sealed => "sealed",
+        AppendError.Poisoned => "poisoned",
+    }
+}
+
+/// The bytes that accepted, unanswered submits are charged.
+priv fn charged(log: SegmentLog) -> u64 { std.sync.Shared.with(log.core) { c => c.used.load(.Acquire) } }
+
+/// What the format charges one unkeyed record of `stream` and `payload` bytes, on its own.
+priv fn charge_of(bytes: u64) -> u64 { 512 + 160 + bytes }
+
+/// Sends each submit to one inbox, with its place as the token.
+priv fn queue_all(log: SegmentLog, inbox: Completions, from: u64, submits: Vec<Vec<NewRecord>>) needs { std.sys.Clock } fails { AppendError } {
+    for i in 0..submits.len() { log.append_to(Submit { records: submits[i].clone() }, inbox, from + i)? }
+}
+
+/// Reads answers until nothing is in flight, in token order.
+priv fn answers(inbox: Completions, count: u64) -> Vec<str> needs { std.sys.Clock } fails { std.tasks.Cancelled } {
+    let done: Vec<Completion> = []
+    while inbox.wait(mut done)? > 0 {}
+    let words: Vec<str> = Vec.filled(count, "")
+    for d in done {
+        words[d.token] = match d.result {
+            .Ok(c) => if c.deduplicated { "matched ${c.records[0].offset}" } else { "at ${c.records[0].offset}" },
+            .Err(e) => match e {
+                .Indeterminate => "indeterminate",
+                .Poisoned => "poisoned",
+                .WrongRevision { .. } => "wrong",
+                .KeyConflict { .. } => "conflict",
+                .PartialRetry => "partial",
+                .Exhausted => "exhausted",
+            },
+        }
+    }
+    words
+}
+
+priv const NOW: Options = Options { linger: std.time.Duration { ns: 0 } }
+
+// ADM-PRECEDENCE.invalid, ADM-PRECEDENCE.unused, KEY-REPEATED, ADM-SIZE.fields
+test "a submit that can never be valid writes nothing and takes no offset, and the largest fields are taken" {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log =>
+                segment_log.testing.forget(gate)
+                let long_key = NewRecord { stream: b"s", expected: .Empty, key: .Some(Vec.filled(257, 1u8)), payload: [] }
+                assert says(log, [move long_key]) == "key length outside limits"
+                assert says(log, []) == "empty submit"
+                assert says(log, [plain("", "x")]) == "stream length outside limits"
+                // The same key is one too many whatever else differs.
+                assert says(log, [under("k", "s", "1"), under("k", "s", "1")]) == "repeated key"
+                assert says(log, [under("k", "s", "1"), under("k", "s", "2")]) == "repeated key"
+                assert says(log, [under("k", "s", "1"), under("k", "t", "1")]) == "repeated key"
+                assert says(log, [under("k", "s", "1"), after(7, under("k", "s", "1"))]) == "repeated key"
+                assert says(log, [under("k", "s", "1"), plain("u", "x"), under("j", "u", "x"), under("k", "v", "9")]) == "repeated key"
+                assert segment_log.testing.calls_of(gate, "write", "") == 0 && charged(log) == 0 && log.watermark() == 0
+
+                // Records without a key may repeat, and the offsets start at 0.
+                assert appended(send(log, [plain("u", "x"), after(0, plain("u", "x"))])?, [position(0, 0), position(1, 1)])
+                // 1024 bytes of stream and 256 of key, in buffers with room to spare.
+                let stream: Vec<u8> = Vec.with_capacity(5000)
+                stream.append_move(Vec.filled(1024, 's'))
+                let key: Vec<u8> = Vec.with_capacity(4096)
+                key.append_move(Vec.filled(256, 'k'))
+                let big = NewRecord { stream: move stream, expected: .Empty, key: .Some(move key), payload: b"p" }
+                assert appended(send(log, [move big])?, [position(2, 0)])
+                let back = log.read(2, 1)?
+                assert back[0].stream.len() == 1024 && back[0].key is .Some(k) && k.len() == 256 && back[0].payload == b"p"
+            }?
+        }
+    }
+}
+
+// ADM-CHARGE, ADM-SIZE.budget, ADM-SIZE.cap
+test "the charge is 512 a submit, 160 a record and its bytes, to the byte" {
+    provide { segment_log.testing.Machine } {
+        // Streams "ab" and "c", keys "k1" and nothing, payloads of 3 and 0 bytes.
+        let two: Vec<NewRecord> = [under("k1", "ab", "xyz"), plain("c", "")]
+        let exact: u64 = 512 + 2 * 160 + 2 + 2 + 3 + 1
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/one", Options { pending_byte_budget: exact - 1 }) { log =>
+                assert says(log, two.clone()) == "too large" && charged(log) == 0
+            }?
+            SegmentLog.scoped("/two", Options { pending_byte_budget: exact, linger: std.time.Duration { ns: 0 } }) { log =>
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let inbox = Completions.new()
+                defer inbox.close()
+                queue_all(log, inbox, 0, [two.clone()])?
+                assert segment_log.testing.await_held(gate)
+                assert charged(log) == exact
+                // Not a byte is left.
+                assert says(log, [plain("c", "")]) == "full" && charged(log) == exact
+                segment_log.testing.release(gate)
+                assert answers(inbox, 1)? == ["at 0"]
+                assert charged(log) == 0
+            }?
+        }
+    }
+}
+
+// ADM-BUDGETS.queue, ADM-BUDGETS.slot, ADM-SIZE.order, ADM-PRECEDENCE.order, ADM-PRECEDENCE.sealing,
+// SEAL-DURING, STEPPED-ORDERS.seal
+test "a full queue says Full only of what could be taken, and a seal or a failure says so first" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for fails in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", Options { queue_capacity: 1, group_byte_cap: 100, linger: std.time.Duration { ns: 0 } }) { log =>
+                    let inbox = Completions.new()
+                    defer inbox.close()
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    queue_all(log, inbox, 0, [[plain("a", "1")]])?
+                    assert segment_log.testing.await_held(gate)
+                    // The writer has taken the first: its slot is free before its answer.
+                    queue_all(log, inbox, 1, [[plain("b", "2")]])?
+                    let one = charged(log)
+                    assert one == 2 * charge_of(2)
+                    assert says(log, [plain("c", "3")]) == "full"
+                    // A refused attempt keeps no bytes.
+                    assert charged(log) == one
+                    let huge = "123456789012345678901234567890123456789012345678901234567890"
+                    assert says(log, [plain("c", huge)]) == "too large"
+                    assert says(log, []) == "empty submit"
+
+                    scope {
+                        if fails {
+                            segment_log.testing.release_failed(gate)
+                            assert answers(inbox, 2)? == ["indeterminate", "poisoned"]
+                            assert says(log, []) == "empty submit" && says(log, [plain("c", huge)]) == "too large"
+                            assert says(log, [plain("c", "3")]) == "poisoned"
+                        } else {
+                            let seal = fork { (try log.seal()).is_ok() }
+                            std.sys.Clock.sleep(std.time.millis(1))
+                            // The seal waits behind a full queue, and the queue is closed already.
+                            assert says(log, [plain("c", "3")]) == "sealed"
+                            assert says(log, []) == "empty submit" && says(log, [plain("c", huge)]) == "too large"
+                            assert inbox.in_flight() == 2
+                            segment_log.testing.release(gate)
+                            assert std.tasks.Task.join_ok(move seal)
+                            assert answers(inbox, 2)? == ["at 0", "at 1"]
+                        }
+                    }
+                    assert charged(log) == 0
+                }?
+            }
+            // Both were queued before the seal, so both are in front of it.
+            if !fails {
+                let found = segment_log.testing.survey("/log")?
+                assert found.payloads == ["1", "2"] && found.segments[0].sealed
+            }
+        }
+    }
+}
+
+// ADM-SIZE.order: the same request once there is room
+test "a submit refused Full is taken once the queue and the budget have room again" {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", Options { queue_capacity: 1, linger: std.time.Duration { ns: 0 } }) { log =>
+                let inbox = Completions.new()
+                defer inbox.close()
+                segment_log.testing.hold(gate, "sync", ".seg")
+                queue_all(log, inbox, 0, [[plain("a", "1")]])?
+                assert segment_log.testing.await_held(gate)
+                queue_all(log, inbox, 1, [[plain("b", "2")]])?
+                assert says(log, [plain("c", "3")]) == "full"
+                segment_log.testing.release(gate)
+                assert answers(inbox, 2)? == ["at 0", "at 1"]
+                assert appended(send(log, [plain("c", "3")])?, [position(2, 0)])
+            }?
+        }
+    }
+}
+
+// ADM-BUDGETS.concurrent
+test "producers at once never reserve more than the budget" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            // Room for two submits of one byte in a one byte stream, and not for three.
+            let budget = 2 * charge_of(2) + charge_of(2) - 1
+            SegmentLog.scoped("/log", Options { pending_byte_budget: budget, linger: std.time.Duration { ns: 0 } }) { log =>
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let taken = std.sync.Atomic.new(0u64)
+                let full = std.sync.Atomic.new(0u64)
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for i in 0..8u64 {
+                        tasks.push_linear(fork {
+                            let word = says(log, [plain("$i", "x")])
+                            if word == "taken" { let _ = taken.fetch_add(1, .AcqRel) }
+                            if word == "full" { let _ = full.fetch_add(1, .AcqRel) }
+                            assert charged(log) <= budget
+                        })
+                    }
+                    std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+                }
+                assert taken.load(.Acquire) == 2 && full.load(.Acquire) == 6 && charged(log) == 2 * charge_of(2)
+                segment_log.testing.release(gate)
+            }?
+        }
+    }
+}
+
+// ADM-RESERVATION.held, ADM-RESERVATION.fail
+test "a submit's bytes are held until its answer, and a failed group gives all of them back" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for fails in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", Options { group_byte_cap: 80, linger: std.time.Duration { ns: 0 } }) { log =>
+                    let inbox = Completions.new()
+                    defer inbox.close()
+                    segment_log.testing.hold(gate, "sync", ".seg")
+                    queue_all(log, inbox, 0, [[under("k", "s", "1")]])?
+                    assert segment_log.testing.await_held(gate)
+                    let original = charged(log)
+                    // A caller that gives up on its answer, a retry of the first, and one more in the queue.
+                    log.append(Submit { records: [plain("t", "2")] })?.release()
+                    queue_all(log, inbox, 1, [[under("k", "s", "1")], [plain("u", "3")]])?
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    assert charged(log) == original + charge_of(2) + charge_of(3) + charge_of(2)
+                    if fails { segment_log.testing.release_failed(gate) } else { segment_log.testing.release(gate) }
+                    let want = if fails { ["indeterminate", "poisoned", "poisoned"] } else { ["at 0", "matched 0", "at 2"] }
+                    let got = answers(inbox, 3)?
+                    assert got == want
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    assert charged(log) == 0
+                }?
+            }
+        }
+    }
+}
+
+// ADM-RESERVATION.release
+test "each answer gives its bytes back before anybody reads it" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", NOW) { log =>
+            assert appended(send(log, [under("k", "s", "1")])?, [position(0, 0)])
+            let inbox = Completions.new()
+            defer inbox.close()
+            // A conflict, a partial retry, a wrong revision, a durable retry and an append.
+            queue_all(log, inbox, 0, [[under("k", "s", "2")], [under("k", "s", "1"), plain("n", "x")], [plain("s", "x")], [under("k", "s", "1")], [plain("t", "3")]])?
+            std.sys.Clock.sleep(std.time.millis(5))
+            assert charged(log) == 0 && inbox.in_flight() == 5
+            assert answers(inbox, 5)? == ["conflict", "partial", "wrong", "matched 0", "at 1"]
+        }?
+    }
+}
