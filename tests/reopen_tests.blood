@@ -439,7 +439,7 @@ test "a damaged group in an older segment fails its reads and no other, and the 
     }
 }
 
-/// Random submits against the model of key_model_tests.blood, over sessions that end in a close, a kill
+/// Random submits against the model of tests/key_model_tests.blood, over sessions that end in a close, a kill
 /// after the last answer, or a power cut.
 priv fn follow_model_across_opens(log_filter: segment_log.engine.FilterBuild, rolls: Vec<u64>, seed: u64) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, ReadError, std.tasks.Cancelled } {
     let state = seed * 1000 + 17

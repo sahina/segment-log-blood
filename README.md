@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="segment-log in Blood" width="560">
+</p>
+
 # segment-log in Blood
 
 This is a port of the core library of [segment-log](https://github.com/ironflowx/segment-log), an embedded append-only event log with group commit, from Rust to [Blood](https://github.com/anomalyco/blood) 0.0.25. It appends, reads, seals and recovers a log, and keeps per-stream revisions and idempotency keys. It writes the same on-disk format as the Rust library (version 4, and it reads version 3) and aims at the same durability guarantee. The server, the repair tool, `verify`, the stepping API, the storage simulator and Rust's fuzz targets are not ported.
@@ -323,10 +327,12 @@ python3 -I bench/compare/report.py WORKDIR
 
 | Path | Holds |
 |---|---|
-| `api.blood` | public types, errors, options |
-| `log.blood`, `reader.blood` | the handle, `Pending`, `Completions`, `LogReader` |
-| `engine/` | writer, sealer, recovery, reads, keys |
-| `codec/` | the on-disk format |
-| `*_tests.blood`, `testdata/` | tests and fixture logs |
+| `api.blood` | public API: types, errors, options |
+| `log.blood`, `reader.blood` | public API: the handle, `Pending`, `Completions`, `LogReader` |
+| `engine/` | internals: writer, sealer, recovery, reads, keys, with the tests of single files beside them |
+| `codec/` | internals: the on-disk format, with the tests of single files beside them |
+| `tests/` | scenario tests |
+| `testdata/` | fixture logs |
 | `bench/` | benchmarks and the Rust comparison |
 | `crosscheck/` | the Rust referee, Blood tools for it, the kill check |
+| `assets/` | the logo |
