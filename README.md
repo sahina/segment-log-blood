@@ -2,6 +2,22 @@
 
 This is a port of the core library of [segment-log](https://github.com/ironflowx/segment-log), an embedded append-only event log with group commit, from Rust to [Blood](https://github.com/anomalyco/blood) 0.0.25. It appends, reads, seals and recovers a log, and keeps per-stream revisions and idempotency keys. It writes the same on-disk format as the Rust library (version 4, and it reads version 3) and aims at the same durability guarantee. The server, the repair tool, `verify`, the stepping API, the storage simulator and Rust's fuzz targets are not ported.
 
+## Context
+
+The original [segment-log](https://github.com/ironflowx/segment-log) is an embedded, append-only event log in Rust. Many callers append records to many streams in one directory. One writer thread packs their submits into groups, and one flush makes a whole group durable before any caller gets an answer. Each stream keeps revisions, an idempotency key makes a retry safe after a crash, and a finished log can be sealed and read in place.
+
+This repository began with one request: rewrite that library in Blood and make it 100 times faster. Three decisions followed.
+
+- **The guarantee stays.** No answer goes out before its group's flush. On the Mac used here that flush takes about 5 ms, and it bounds every append. Appends cannot be 100 times faster without weakening the guarantee, and the port does not weaken it. [Performance](#performance-against-the-rust-library) gives the measured ratio for each workload: 1.05 to 1.43 on appends, 1.2 to 1.8 on reads, 1.2 to 6.2 on open and recovery.
+- **The files stay.** The port writes format version 4 and reads version 3, so either library can open, extend and read a log that the other wrote.
+- **The scope is the core library.** The parts named above are not ported.
+
+The Rust repository's tests served as the specification. They pin down 322 behaviours. 306 have a Blood test here, and 12 concern Rust internals and do not apply. Four are not covered by the test suite: two need a child process that gets killed, which `crosscheck/kill.py` checks from outside the suite, one is the read window listed under [differences](#differences-from-the-rust-library), and one is Rust's memory accounting.
+
+A referee program built on the original Rust library checks the port from outside. During the reviews of this port both libraries opened and read tens of thousands of damaged, killed and hand-built logs. They gave the same verdict, the same records and the same file bytes, apart from the differences listed below. Crash safety is tested on Blood's simulated disk, which can cut power between any two writes or flushes.
+
+Blood is pre-alpha. Two of its features matter here. Its types track ownership, so the compiler refuses a program that forgets to close a log or drops a pending answer. Its standard library has the simulated disk and a deterministic scheduler, so a test can replay one exact interleaving of callers, writer and power cut.
+
 ## The guarantee
 
 A successful answer to a submit means its records are durable. One writer thread per log packs waiting submits into a group, writes the group, flushes it once, and only then answers anyone in it. A `LOCK` file keeps a second writer out. On macOS the flush is `F_FULLFSYNC`.
@@ -221,9 +237,79 @@ The full test run is slow. One run on a busy Apple M1 Max took about 12 minutes.
 
 [crosscheck/README.md](crosscheck/README.md) describes a referee built on the original Rust library (`cargo build --release` in `crosscheck/rust`). It dumps and verifies logs this port writes, and writes logs for the port to read. `crosscheck/kill.py` kills a writer at random moments, reopens the log, and checks every answer it had given. It needs the referee. Killing a process keeps the page cache, so it cannot find a missing flush.
 
-## Speed
+## Performance against the Rust library
 
-[bench/compare/README.md](bench/compare/README.md) runs the same workloads on the Rust library and on this port, on one machine:
+The comparison is with segment-log 0.4.0 at commit 907d0ac, built in release mode. `bench/compare` runs the same workloads on both libraries, on one machine and one volume. Both sides write the same record bytes and flush with `F_FULLFSYNC`. Rust builds the read and open fixtures once, and both libraries then measure on the same files.
+
+The figures come from one `full` run on 2026-12-29: Apple M1 Max with 8 performance and 2 efficiency cores, 64 GiB, macOS 27.2, APFS on the internal SSD, Rust 1.100.1, Blood 0.0.25. Each figure is the median of three rounds that alternate Rust and Blood. The machine was not quiet. The 1-minute load was between 3 and 57, and above 4 before 125 of the 143 runs, so read the ratios as approximate.
+
+### Appends
+
+256-byte payloads with keys, one record per submit, one stream per caller, 1 ms linger, default options. Each caller waits for its answer before it sends the next submit. Threads are OS threads that each block on their answer. Pipelined callers share 4 threads in Rust and 4 tasks in Blood, which submit for all their callers and then collect the answers.
+
+| Callers | Rust records/s | Blood records/s | Blood / Rust | Rust ack p50, p99 ms | Blood ack p50, p99 ms | Rust submits per flush | Blood submits per flush |
+|---|---|---|---|---|---|---|---|
+| 1 thread | 144 | 152 | 1.06 | 7.01, 12.3 | 6.20, 11.8 | 1.0 | 1.0 |
+| 4 threads | 570 | 599 | 1.05 | 6.99, 12.9 | 6.33, 12.1 | 4.0 | 4.0 |
+| 16 threads | 1,998 | 2,348 | 1.18 | 7.17, 15.4 | 6.35, 12.5 | 12.4 | 15.9 |
+| 200 threads | 17,517 | 20,261 | 1.16 | 11.3, 18.4 | 9.92, 18.3 | 104 | 130 |
+| 1,000 threads | 79,124 | 113,097 | 1.43 | 12.5, 19.6 | 8.79, 15.5 | 501 | 998 |
+| 1,000 pipelined | 87,852 | 96,504 | 1.10 | 11.0, 21.3 | 9.21, 20.7 | 670 | 693 |
+| 10,000 pipelined | 263,180 | 314,198 | 1.19 | 22.4, 37.1 | 19.8, 32.8 | 3,306 | 3,300 |
+
+Submits per flush is the mean, counted from the frames on disk.
+
+Both sides flush in about 5 ms. Separate instrumented runs gave a p50 of 4.9 to 5.3 ms in Rust and 4.8 to 5.0 ms in Blood. With the 1 ms linger, that caps one caller at about 150 records/s in either library, which is why the first rows are close to 1.
+
+The rest of the difference is how many submits share a flush. Rust's writer wakes four callers and lets them wake the others. With 1,000 threads its callers settle into two cohorts, and each round costs two flushes. This port's writer wakes every caller itself. Nearly all of them have sent their next submit before the writer cuts the next group, so each round costs one flush. A copy of the Rust library changed to wake all callers itself matched this port, with a ratio of 1.01 and a range of 0.84 to 1.03. This holds for callers that wait for their answers. Arrivals that do not wait were not measured, and Rust's relay may do better there.
+
+The 1,000-caller pipelined row is a tie. Its ranges overlap: 77,280 to 88,484 for Rust and 72,160 to 102,635 for Blood. At 10,000 callers both sides retry millions of times on a full queue, which holds 4,096 submits by default.
+
+### Reads
+
+One reader on a sealed log, 64 records per call, 10 s per run, warm page cache. The large fixture has 10,000,000 records in frames of 512 to 3,584 records. The small one has 200,000 records in frames of 4. Rust returns records that own their bytes, so the ratio uses this port's owned reads. The reused `ReadBatch` has no Rust counterpart and stands beside them.
+
+| Fixture and pattern | Rust owned, records/s | Blood owned, records/s | Blood / Rust | Blood reused batch, records/s |
+|---|---|---|---|---|
+| Large frames, scan | 6.94 million | 10.72 million | 1.54 | 19.71 million |
+| Large frames, random | 413,000 | 504,000 | 1.22 | 494,000 |
+| Small frames, scan | 5.35 million | 9.43 million | 1.76 | 16.56 million |
+| Small frames, random | 5.41 million | 6.83 million | 1.26 | 10.18 million |
+
+The port checks each frame with a CRC-32C built on carry-less multiplication. On this Mac it runs at about 20 GB/s, against 5 GB/s for the table version in Blood's standard library. It also walks each frame once and copies each record once. Before those changes its random reads on large frames ran at half of Rust's rate. A random read of a large frame is mostly one file read and one checksum of about 600 KB, so that row gains least. Writes still use the standard library's CRC, so the two implementations check each other.
+
+### Open and recovery
+
+The harness opens one Rust-built log of 100 sealed keyed segments of 64 MiB and a 4 MiB active one, 10 opens per run, warm cache. Only `open` is timed.
+
+| Open | Rust p50 ms | Blood p50 ms | Rust / Blood |
+|---|---|---|---|
+| Writer open, 100 segments | 30.8 | 17.4 | 1.8 |
+| Sealed-reader open, 100 segments | 17.2 | 6.50 | 2.6 |
+
+The cases below come from the script that drove the optimization work, not from `bench/compare`. They are the p50 of opens that alternate Rust and Blood on Rust-built fixtures, at a load of 11 to 15.
+
+| Fixture | Rust p50 ms | Blood p50 ms | Rust / Blood |
+|---|---|---|---|
+| Writer open, 4 sealed segments | 15.2 | 12.5 | 1.2 |
+| Large unsealed newest segment, scanned on open | 65.5 | 30.5 | 2.1 |
+| Sealed-reader open, 4 segments | 4.7 | 1.8 | 2.6 |
+| 64 MiB torn tail of random bytes | 153 | 39 | 3.9 |
+| 64 MiB torn tail of zeros | 150 | 40 | 3.8 |
+| 64 MiB torn tail of old records | 246 | 40 | 6.2 |
+| Format 3 log | 103 | 73 | 1.4 |
+
+During an open the port reads segments on up to eight threads, and it searches a torn tail with SIMD. Every verdict, every written byte and the order of writes and flushes are the same as before those changes.
+
+### What these figures do not show
+
+- A quiet machine. A rerun on an idle machine may move any ratio.
+- Another machine, Linux, or a disk with a different flush cost. A cheaper flush raises every append row on both sides and gives the CPU work per record more weight.
+- Callers that do not wait for their answers, more than one reader, or a cold page cache.
+
+### Run it yourself
+
+[bench/compare/README.md](bench/compare/README.md) has the definitions of every measure and the remaining differences between the two sides.
 
 ```sh
 bench/compare/setup.sh WORKDIR
@@ -231,29 +317,7 @@ bench/compare/run.sh WORKDIR full
 python3 -I bench/compare/report.py WORKDIR
 ```
 
-`WORKDIR` must be outside the repository. Run it on a quiet machine.
-
-One `full` run, 2026-12-29: Apple M1 Max, macOS 27.2, APFS, Rust 1.100.1 at commit 907d0ac, Blood 0.0.25. Each figure is the median of three rounds that alternate Rust and Blood. The machine was not quiet (1-minute load between 3 and 57, above 4 before most runs), so read the ratios as approximate.
-
-| Measurement | Rust | Blood | Blood / Rust |
-|---|---|---|---|
-| Appends, 1 thread, records/s | 144 | 152 | 1.06 |
-| Appends, 4 threads, records/s | 570 | 599 | 1.05 |
-| Appends, 16 threads, records/s | 1,998 | 2,348 | 1.18 |
-| Appends, 200 threads, records/s | 17,517 | 20,261 | 1.16 |
-| Appends, 1,000 threads, records/s | 79,124 | 113,097 | 1.43 |
-| Appends, 1,000 callers pipelined through 4 threads or tasks, records/s | 87,852 | 96,504 | 1.10 |
-| Appends, 10,000 callers pipelined, records/s | 263,180 | 314,198 | 1.19 |
-| Sealed scan, owned records, large frames, records/s | 6.94 million | 10.72 million | 1.54 |
-| Sealed random reads, owned records, large frames, records/s | 413,000 | 504,000 | 1.22 |
-| Sealed scan, owned records, small frames, records/s | 5.35 million | 9.43 million | 1.76 |
-| Sealed random reads, owned records, small frames, records/s | 5.41 million | 6.83 million | 1.26 |
-| Writer open, 100 sealed segments, p50 ms | 30.8 | 17.4 | 0.57 |
-| Sealed-reader open, 100 segments, p50 ms | 17.2 | 6.50 | 0.38 |
-
-Appends use 256-byte payloads with keys, one record per submit, and each caller waits for its answer before it sends the next. Both sides wait for the same flush (p50 about 5 ms), which bounds every append row. The lead at 1,000 threads comes from how callers are woken: Rust's two cohorts cost two flushes per round where this port needs one. Reads use one reader and 64 records per call; large frames hold about 2,300 records and small frames 4.
-
-The reused `ReadBatch` has no Rust counterpart. It reads 19.7 million records/s (large scan), 494,000 (large random), 16.6 million (small scan) and 10.2 million (small random).
+`WORKDIR` must be outside the repository. `setup.sh` clones the Rust library at the pinned commit and builds both sides. The run takes about 30 minutes and 10 GiB, and `WORKDIR/report.md` then holds the tables, the load before each run and the exact commands.
 
 ## Layout
 
