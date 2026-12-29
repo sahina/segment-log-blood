@@ -1,0 +1,44 @@
+/// Sends the whole workload again to the log that holds it, as `segment-log-crosscheck retry` does:
+///
+///     retry DIR --seed S --streams K --payload-len L --keyed [--records N] [--per-submit M] [--seal-after]
+///
+/// Opening the log recovers it. Then every submit must be answered `deduplicated` with its first
+/// positions, a changed record `KeyConflict` and a mix of old and new `PartialRetry`, and nothing may be
+/// appended. Exit 1 is another answer, with the difference on stdout; any error exits 2.
+namespace segment_log_tools.retry
+
+priv const USAGE: str = "usage: retry DIR --seed S --streams K --payload-len L --keyed [--records N] [--per-submit M] [--seal-after]"
+
+priv fn run(args: segment_log_tools.workload.Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } fails { segment_log_tools.workload.Refused, segment_log_tools.workload.Mismatch, std.sys.IoError } {
+    let params = args.workload()?
+    if !params.keyed { fail segment_log_tools.workload.Refused { why: "retry needs a keyed workload: give --keyed" } }
+    let .Some(dir) = args.dir else { fail segment_log_tools.workload.Refused { why: USAGE.clone() } }
+    let owner = segment_log_tools.workload.open_existing(dir, segment_log.Options {})?
+    defer owner.close()
+    let watermark = owner.log.watermark()
+    params.records = args.number("--records") ?? watermark
+    if watermark != params.records { fail segment_log_tools.workload.Mismatch { why: "mismatch: expected watermark ${params.records}, got $watermark" } }
+    if params.records == 0 { fail segment_log_tools.workload.Refused { why: "there is no record to retry" } }
+    segment_log_tools.workload.retry_all(owner.log, params)?
+    if args.flag("--seal-after") { owner.log.seal() catch { e => fail segment_log_tools.workload.Refused { why: "$e" } } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    try {
+        run(segment_log_tools.workload.Args.parse(std.os.args(), ["--seed", "--records", "--streams", "--payload-len", "--per-submit"], ["--keyed", "--seal-after"], USAGE)?)?
+        0
+    } catch {
+        segment_log_tools.workload.Refused { why } => failed(why),
+        segment_log_tools.workload.Mismatch { why } => {
+            let told = try segment_log_tools.workload.say(why)
+            if told is .Err(e) { return failed("${e.kind} ${e.path}") }
+            1
+        },
+        std.sys.IoError { kind, path } => failed("$kind $path"),
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $why")
+    2
+}

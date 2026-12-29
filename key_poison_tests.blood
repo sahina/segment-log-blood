@@ -1,0 +1,385 @@
+/// A key lookup that fails: the log cannot tell a retry from a new submit any more, so it stops. It
+/// never answers as if the key were new, or as if it matched.
+namespace segment_log
+
+priv fn word(result: Result<Committed, CommitError>) -> str {
+    match result {
+        .Ok(c) => if c.deduplicated { "matched" } else { "ok" },
+        .Err(e) => match e { .Indeterminate => "indeterminate", .Poisoned => "poisoned", .KeyConflict { .. } => "conflict", .PartialRetry => "partial", _ => "other" },
+    }
+}
+
+/// Queues all of `submits` at once and returns each one's answer.
+priv fn send_all(log: SegmentLog, submits: Vec<Vec<NewRecord>>) -> Vec<str> needs { std.sys.Clock } fails { AppendError, std.tasks.Cancelled } {
+    let inbox = Completions.new()
+    defer inbox.close()
+    for i in 0..submits.len() { log.append_to(Submit { records: submits[i].clone() }, inbox, i)? }
+    let words: Vec<str> = Vec.filled(submits.len(), "")
+    let done: Vec<Completion> = []
+    while inbox.wait(mut done)? > 0 {
+        // Whoever has an answer can read the cause.
+        for d in done {
+            words[d.token] = word(d.result)
+            if d.result is .Err(.Indeterminate) || d.result is .Err(.Poisoned) { assert log.poison_cause() is .Some(_) }
+        }
+        done.clear()
+    }
+    words
+}
+
+/// Changes the bytes of a file at `at`.
+priv fn overwrite(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    let written = try std.sys.Fs.write_at(fd, at, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let _ = written?
+}
+
+priv fn cut_to(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    let cut = try std.sys.Fs.truncate(fd, len)
+    std.sys.Fs.close_quiet(move fd)
+    cut?
+}
+
+/// Two groups in the segment at offset 2, whose keys are `s1a`, `s1b` and `s1c`, with a segment before
+/// it and two after it. The first group of the newest segment has key `last`.
+priv fn append_segments(log: SegmentLog) needs { std.sys.Clock } fails { AppendError } {
+    assert appended(send(log, [under("s0a", "a", "00000"), under("s0b", "b", "11111")])?, [position(0, 0), position(1, 0)])
+    assert appended(send(log, [under("s1a", "c", "2"), under("s1b", "d", "3")])?, [position(2, 0), position(3, 0)])
+    assert appended(send(log, [after(0, under("s1c", "c", "4"))])?, [position(4, 1)])
+    assert appended(send(log, [plain("big1", BIG), plain("big2", BIG)])?, [position(5, 0), position(6, 0)])
+    assert appended(send(log, [under("last", "e", "7")])?, [position(7, 0)])
+}
+
+/// With these, `append_segments` rolls before its second, fourth and fifth group, and the newest segment
+/// has room for more.
+priv const BIG: str = "0123456789012345678901234567890123456789012345678901234567890123456789"
+priv const FOUR: Options = Options { roll_bytes: 150 }
+
+priv fn segment_file(base: u64) -> str { "/log/${segment_log.testing.name_of(base)}" }
+
+/// Where the segment's second group, its key filter, and the first key index page are, and the segment's bytes.
+priv struct Layout {
+    second: u64
+    filter: u64
+    pages: u64
+    file: Vec<u8>
+    log: segment_log.codec.LogId
+}
+
+priv fn layout_of(base: u64) -> Layout needs { std.sys.Fs } fails { std.sys.IoError, segment_log.codec.Error } {
+    let file = std.sys.Fs.read(segment_file(base))?
+    let log = segment_log.codec.LogId.new(segment_log.codec.decode_header(file[0..segment_log.codec.HEADER_LEN])?.log_id)
+    let first = segment_log.codec.HEADER_LEN
+    let second = first + segment_log.codec.frame_len(file[first..])?
+    let at = first
+    loop {
+        let len = segment_log.codec.frame_len(file[at..])?
+        let frame = segment_log.codec.decode(log, file[at..at + len])?
+        if frame.body is .KeyFilter { .. } {
+            return Layout { second, filter: at, pages: at + len + segment_log.codec.ENVELOPE_LEN + segment_log.codec.BODY_HEADER_LEN, file, log }
+        }
+        at += len
+    }
+}
+
+/// How a lookup of key `s1c` or `last` goes wrong.
+priv struct Damage {
+    name: str
+    cause: PoisonCause
+    /// The read that fails, counted from the first lookup, or 0.
+    read: u64
+    /// What to write, and where in the file of the segment at `base`.
+    base: u64
+    at: u64
+    bytes: Vec<u8>
+    /// The file's new end, or 0.
+    end: u64
+}
+
+priv fn failing(name: str, purpose: Purpose, read: u64) -> Damage {
+    Damage { name: name.clone(), cause: .Io { purpose, kind: .Other { code: 5 } }, read, base: 2, at: 0, bytes: [], end: 0 }
+}
+
+priv fn cut_short(name: str, purpose: Purpose, base: u64, end: u64) -> Damage {
+    Damage { name: name.clone(), cause: .Io { purpose, kind: .UnexpectedEof }, read: 0, base, at: 0, bytes: [], end }
+}
+
+priv fn damaged_at(name: str, base: u64, position: u64, at: u64, move bytes: Vec<u8>) -> Damage {
+    Damage { name: name.clone(), cause: .Corrupt { segment: base, position }, read: 0, base, at, bytes: move bytes, end: 0 }
+}
+
+/// The first key index page of `l`, a segment of three keys, with every entry changed by `change` and a
+/// right CRC.
+priv fn patched_page(l: Layout, base: u64, change: (segment_log.codec.KeyEntry) -> segment_log.codec.KeyEntry) -> Vec<u8> {
+    let page = std.bytes.Bytes.new()
+    page.push_bytes(l.file[l.pages..l.pages + segment_log.codec.PAGE_SIZE])
+    for i in 0..3u64 {
+        let at = segment_log.codec.KEY_ENTRY_LEN * i
+        let e = change(segment_log.codec.KeyEntry { hash: std.bytes.load_u64_le(page.view_of(), at), position: std.bytes.load_u32_le(page.view_of(), at + 8), record: std.bytes.load_u32_le(page.view_of(), at + 12) })
+        page.put_u32_le(at + 8, e.position)
+        page.put_u32_le(at + 12, e.record + i.to_u32() * 100)
+    }
+    page.put_u32_le(segment_log.codec.PAGE_SIZE - 4, l.log.page_crc(base, 0, page.view_of()))
+    page.into_vec()
+}
+
+priv fn flipped(l: Layout, at: u64) -> Vec<u8> { [l.file[at] ^ 0x40] }
+
+/// Ways to fail the lookup of `s1c`, which is in the second group of the segment at offset 2.
+priv fn sealed_damage() -> Vec<Damage> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.codec.Error } {
+    let l = layout_of(2)?
+    let all: Vec<Damage> = []
+    // The page, the frame's length, and the frame.
+    all.push(failing("page EIO", .KeyIndex, 1))
+    all.push(failing("envelope EIO", .Lookup, 2))
+    all.push(failing("frame EIO", .Lookup, 3))
+    all.push(cut_short("page cut", .KeyIndex, 2, l.pages + 100))
+    all.push(cut_short("no page", .KeyIndex, 2, l.pages))
+    all.push(damaged_at("page flipped", 2, l.pages, l.pages + 3, flipped(l, l.pages + 3)))
+    all.push(damaged_at("page zeroed", 2, l.pages, l.pages, Vec.filled(4096, 0)))
+    // Valid pages that name no group frame, or no record of one.
+    all.push(damaged_at("entry in the header", 2, l.pages, l.pages, patched_page(l, 2) { e => segment_log.codec.KeyEntry { hash: e.hash, position: 63, record: e.record } }))
+    all.push(damaged_at("entry past the groups", 2, l.pages, l.pages, patched_page(l, 2) { e => segment_log.codec.KeyEntry { hash: e.hash, position: l.filter.to_u32(), record: e.record } }))
+    all.push(damaged_at("entry inside a frame", 2, l.second + 1, l.pages, patched_page(l, 2) { e => segment_log.codec.KeyEntry { hash: e.hash, position: (l.second + 1).to_u32(), record: e.record } }))
+    all.push(damaged_at("entry of no record", 2, l.second, l.pages, patched_page(l, 2) { e => segment_log.codec.KeyEntry { hash: e.hash, position: l.second.to_u32(), record: 1 } }))
+    // The frame: its length, its bytes, and a valid frame of the wrong kind or place.
+    all.push(damaged_at("length zeroed", 2, l.second, l.second, [0, 0, 0, 0]))
+    all.push(damaged_at("length too large", 2, l.second, l.second, [0, 0, 1, 0]))
+    all.push(damaged_at("frame flipped", 2, l.second, l.second + 40, flipped(l, l.second + 40)))
+    let close = std.bytes.Bytes.new()
+    segment_log.codec.encode_close(l.log, 1, 4, mut close)
+    all.push(damaged_at("a close frame", 2, l.second, l.second, close.into_vec()))
+    let elsewhere = std.bytes.Bytes.new()
+    segment_log.codec.encode_group(l.log, 1, 5, 0, [segment_log.codec.Entry { stream: b"c", key: .Some(b"s1c"), payload: b"4", revision: 1 }], mut elsewhere)?
+    all.push(damaged_at("another segment's group", 2, l.second, l.second, elsewhere.into_vec()))
+    all
+}
+
+/// Ways to fail the lookup of `last`, which is in the first group of the active segment, at offset 7.
+priv fn active_damage() -> Vec<Damage> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.codec.Error } {
+    let first = segment_log.codec.HEADER_LEN
+    let file = std.sys.Fs.read(segment_file(7))?
+    let log = segment_log.codec.LogId.new(segment_log.codec.decode_header(file[0..first])?.log_id)
+    let all: Vec<Damage> = [failing("active EIO", .Lookup, 1)]
+    all.push(cut_short("active cut", .Lookup, 7, file.len() - 1))
+    all.push(cut_short("active gone", .Lookup, 7, first))
+    all.push(damaged_at("active flipped", 7, first, first + 45, [file[first + 45] ^ 1]))
+    all.push(damaged_at("active length", 7, first, first, [file[first] - 1]))
+    // Valid frames that are not the group that was published there.
+    let entry = segment_log.codec.Entry { stream: b"e", key: .Some(b"last"), payload: b"7", revision: 0 }
+    let other = std.bytes.Bytes.new()
+    segment_log.codec.encode_group(log, 1, 8, 0, [entry], mut other)?
+    all.push(damaged_at("active, another offset", 7, first, first, other.into_vec()))
+    let renamed = std.bytes.Bytes.new()
+    segment_log.codec.encode_group(log, 1, 7, 0, [segment_log.codec.Entry { stream: b"e", key: .Some(b"lasu"), payload: b"7", revision: 0 }], mut renamed)?
+    all.push(damaged_at("active, another key", 7, first, first, renamed.into_vec()))
+    // A shorter one, at the end of the file.
+    let short = std.bytes.Bytes.new()
+    segment_log.codec.encode_group(log, 1, 7, 0, [segment_log.codec.Entry { stream: b"e", key: .Some(b"last"), payload: b"", revision: 0 }], mut short)?
+    let cut = cut_short("active, a shorter frame", .Lookup, 7, first + short.len())
+    cut.at = first
+    cut.bytes = short.into_vec()
+    all.push(move cut)
+    all
+}
+
+/// Fails the `n`th read from now on. The disk counts every read since it was made, so this reads up to a
+/// known count first.
+priv fn fail_read(n: u64) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let known: u64 = 50
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: known })
+    let fd: std.os.Fd = std.sys.Fs.open(segment_file(0), .Read)?
+    let into = std.bytes.Bytes.new()
+    let reached = false
+    for _ in 0..known {
+        if !reached && (try std.sys.Fs.read_at(fd, 0, 1, mut into)).is_err() { reached = true }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    assert reached
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: known + n })
+}
+
+/// Runs a log into the damage, with a group that is being gathered or without one, and checks who gets
+/// which answer.
+@inline
+priv fn fail_lookup(number: u64, active: bool, gathering: bool, seed: u64) -> bool needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, std.tasks.Cancelled, segment_log.codec.Error } {
+    let _ = std.sim.Disk.run(.Reset)?
+    // Without the builder every read here is a lookup's.
+    let core = segment_log.engine.prepare("/log", FOUR, segment_log.engine.Limits { log_filter: .Off }, false)?
+    let last = false
+    let stopped_at: u64 = 0
+    drive(move core) { log =>
+        append_segments(log)?
+        assert std.sys.Fs.list("/log")?.len() == 5
+        let all = if active { active_damage()? } else { sealed_damage()? }
+        last = number + 1 == all.len()
+        let how: view Damage = all[number]
+        if how.bytes.len() > 0 { overwrite(segment_file(how.base), how.at, how.bytes)? }
+        if how.end > 0 { cut_to(segment_file(how.base), how.end)? }
+        if how.read > 0 { fail_read(how.read)? }
+        let before = disk_edges()?
+        let bad = if active { under("last", "e", "7") } else { after(0, under("s1c", "c", "4")) }
+        let words = if gathering {
+            send_all(log, [
+                [under("n1", "n1", "x"), plain("n2", "y")]
+                [under("n1", "n1", "x")]
+                [under("n1", "n1", "z")]
+                [under("n3", "n3", "x"), bad.clone()]
+                [under("n4", "n4", "x")]
+                [bad.clone()]
+            ])?
+        } else {
+            send_all(log, [[bad.clone()], [bad.clone()], [under("n4", "n4", "x")]])?
+        }
+        // An answer that was final before the failure stays. Nothing of the group was written, but its
+        // submits cannot know. What is behind it was never looked at.
+        let want: Vec<str> = if gathering {
+            ["indeterminate", "indeterminate", "conflict", "indeterminate", "poisoned", "poisoned"]
+        } else {
+            ["indeterminate", "poisoned", "poisoned"]
+        }
+        // Named, so that a failure says which damage it was.
+        std.r#test.assert_msg(words == want, "${how.name}, gathering $gathering: $words")
+        std.r#test.assert_msg(log.poison_cause() == Option.Some(how.cause), "${how.name}, gathering $gathering: another cause")
+        assert log.watermark() == 8
+        let refused = try { log.append(Submit { records: [plain("z", "")] })?.release(); false } catch { AppendError.Poisoned => true, _ => ? }
+        assert refused && (try log.seal()) is .Err(.Poisoned)
+        stopped_at = disk_edges()?
+        assert stopped_at == before
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    }
+    // Not even a close frame.
+    assert disk_edges()? == stopped_at
+    if active || number > 2 { return last }
+    // The file is whole after a read error: every record is there, now and after a power cut.
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let found = segment_log.testing.survey("/log")?
+    assert found.wrong is .None && found.payloads.len() == 8 && !repeats_a_key(found)
+    last
+}
+
+/// Every damage from `first` to `end`, with and without a group.
+@inline
+priv fn fail_lookups(active: bool, first: u64, end: u64, seed: u64) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, std.tasks.Cancelled, segment_log.codec.Error } {
+    for number in first..end {
+        let last = fail_lookup(number, active, true, seed)?
+        assert fail_lookup(number, active, false, seed)? == last
+        // None of the list is left out.
+        assert last == (number + 1 == (if active { 8 } else { 16 }))
+    }
+}
+
+test "a failed lookup of a key in the active segment poisons the log" (seed: u64) {
+    provide { segment_log.testing.Machine } { fail_lookups(true, 0, 8, seed)? }
+}
+
+// The simulated machine has too little memory for all of a sealed key's in one test.
+test "a key index or a sealed group that cannot be read poisons the log" (seed: u64) {
+    provide { segment_log.testing.Machine } { fail_lookups(false, 0, 5, seed)? }
+}
+
+test "a damaged key index page poisons the log, and the cause names it" (seed: u64) {
+    provide { segment_log.testing.Machine } { fail_lookups(false, 5, 9, seed)? }
+}
+
+test "a key index entry that names no record poisons the log, and the cause names the frame" (seed: u64) {
+    provide { segment_log.testing.Machine } { fail_lookups(false, 9, 11, seed)? }
+}
+
+test "a damaged group in a sealed segment poisons the log, and the cause names it" (seed: u64) {
+    provide { segment_log.testing.Machine } { fail_lookups(false, 11, 16, seed)? }
+}
+
+/// A group with originals, their retries and final answers, on a disk with these faults. Returns whether
+/// the group failed, and not an operation before or after it.
+priv fn fail_group(faults: std.sim.SimFsFaults, seed: u64) -> bool needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, std.tasks.Cancelled } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(faults)
+    let stopped_at: Option<u64> = .None
+    // Two of these records fit in a group.
+    SegmentLog.scoped("/log", Options { group_byte_cap: 73 }) { log =>
+        if appended(send(log, [under("old", "o", "0")])?, [position(0, 0)]) {
+            let words = send_all(log, [
+                [under("k1", "a", "1")]
+                [under("k1", "a", "1")]
+                [under("old", "o", "0")]
+                [under("k1", "a", "1"), under("old", "o", "0")]
+                [under("k2", "b", "2")]
+                [under("k1", "a", "2")]
+                [under("k2", "b", "2")]
+                // It does not fit, so it waits for the next group. What follows is still queued.
+                [under("k3", "c", "3")]
+                [under("k1", "a", "1")]
+                [under("old", "o", "0")]
+            ])?
+            if words[0] != "ok" {
+                std.r#test.assert_msg(words == ["indeterminate", "indeterminate", "matched", "indeterminate", "indeterminate", "conflict", "indeterminate", "poisoned", "poisoned", "poisoned"], "$words")
+                assert log.poison_cause() is .Some(.Io { purpose: .Group, .. })
+                assert log.watermark() == 1
+                stopped_at = .Some(disk_edges()?)
+            }
+        }
+    }?
+    let .Some(edges) = stopped_at else { return false }
+    // Nothing is written after the failure.
+    assert disk_edges()? == edges
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let found = segment_log.testing.survey("/log")?
+    // The originals are there both or neither, once, and nothing of the refused ones.
+    assert found.wrong is .None && !repeats_a_key(found)
+    assert found.payloads == ["0"] || found.payloads == ["0", "1", "2"]
+    true
+}
+
+test "retries of a group that fails get its outcome, and a final answer stays" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let failed: u64 = 0
+        for n in 1..12u64 {
+            let hit = try { fail_group(std.sim.SimFsFaults { eio_at: n, space: 0 }, seed)? } catch { OpenError.Io(_) => false, _ => ? }
+            if hit { failed += 1 }
+        }
+        // The group's write and its flush.
+        assert failed == 2
+        // The header's write and the first group's come before this one.
+        assert fail_group(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 3 }, seed)?
+        // A header, a group of one record, and room for half a frame.
+        assert fail_group(std.sim.SimFsFaults { eio_at: 0, space: 64 + 53 + 30 }, seed)?
+    }
+}
+
+/// One caller's submit is first in a group of 3,000 when a lookup fails. Its answer comes while the
+/// writer still gives the others theirs. Returns whether it failed with the group, and false if the
+/// linger was over too soon. The VM runs the writer to its end before the caller, so this is native.
+priv fn fail_wide_group() -> bool needs { std.r#test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { std.sys.IoError, OpenError, AppendError } {
+    let root = std.r#test.TempDir.with_prefix("segment-log")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let owner = SegmentLog.open(root.join("log")?, Options { linger: std.time.Duration { ns: 500_000_000 } })?
+    defer owner.close()
+    let log: view SegmentLog = owner.log
+    assert appended(send(log, [under("last", "e", "7")])?, [position(0, 0)])
+    overwrite(root.join("log/${segment_log.testing.name_of(0)}")?, segment_log.codec.HEADER_LEN + 45, [0xff])?
+    let first = log.append(Submit { records: [plain("first", "")] })?
+    let queued = try {
+        for i in 0..3000u64 { log.append(Submit { records: [plain("s$i", "")] })?.release() }
+        log.append(Submit { records: [under("last", "e", "7")] })?.release()
+        true
+    } catch { _ => false }
+    let got = try first.wait()
+    let cause = log.poison_cause()
+    if !queued || got is .Ok(_) { return false }
+    std.r#test.assert_msg(word(got) == "indeterminate", "another answer")
+    std.r#test.assert_msg(cause is .Some(.Corrupt { segment: 0, .. }), "an answer came before the cause")
+    true
+}
+
+@timeout(ms: 60_000)
+test "whoever learns of a failed lookup can read its cause at once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let failed: u64 = 0
+        for _ in 0..4u64 { if fail_wide_group()? { failed += 1 } }
+        assert failed > 0
+    }
+}

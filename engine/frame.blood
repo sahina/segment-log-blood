@@ -1,0 +1,37 @@
+/// Where the engine's state becomes the codec's bytes. The engine always writes `FORMAT_VERSION`.
+///
+/// Admission and the writer keep every limit that the codec checks, so a refusal here is a bug. It
+/// traps, as Rust's `expect` does: the process ends and nothing more is acknowledged.
+namespace segment_log.engine
+
+@derive(Copy)
+pub struct GroupHead {
+    pub epoch: u64
+    pub base_offset: u64
+    pub append_time: u64
+}
+
+pub fn put_segment_header(mut out: std.bytes.Bytes, log: segment_log.codec.LogId, base_offset: u64, epoch: u64) {
+    segment_log.codec.encode_header(segment_log.codec.Header { version: segment_log.codec.FORMAT_VERSION, log_id: log.bytes, base_offset, epoch }, mut out)
+}
+
+/// Appends one whole group frame to `out`. `assigned` has the revision of each record, in order.
+pub fn put_group(mut out: std.bytes.Bytes, log: segment_log.codec.LogId, head: GroupHead, requests: [Request], assigned: [u64]) {
+    let entries: Vec<segment_log.codec.Entry> = Vec.with_capacity(assigned.len())
+    for r in 0..requests.len() {
+        for i in 0..requests[r].submit.records.len() {
+            entries.push(entry(requests[r].submit.records[i], assigned[entries.len()]))
+        }
+    }
+    let encoded = try segment_log.codec.encode_group(log, head.epoch, head.base_offset, head.append_time, entries, mut out)
+    assert encoded.is_ok()
+}
+
+priv fn entry(record: segment_log.NewRecord, revision: u64) -> segment_log.codec.Entry from { record } {
+    segment_log.codec.Entry {
+        stream: record.stream
+        key: match record.key { .Some(k) => .Some(k.view_of()), .None => .None }
+        payload: record.payload
+        revision
+    }
+}

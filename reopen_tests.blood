@@ -1,0 +1,640 @@
+/// A log that is closed, or fails, or loses power, and is then opened for writing again: its answers stay
+/// the same and it goes on (rust: acceptance/summary_open.rs, durable_keys.rs, unknown_retries.rs,
+/// sealed_keys/lifetime.rs, sealed_keys/collisions.rs, seal/sealed_open.rs, poison.rs, append_time.rs,
+/// close_frame.rs, counters.rs).
+namespace segment_log
+
+/// Whether the log has exactly the records of `append_originals`, each with all its fields.
+priv fn has_originals(log: SegmentLog) -> bool needs { std.sys.Fs } fails { ReadError } {
+    let want = [under("k0", "a", "p0"), under("k1", "a", "p1"), under("k2", "b", "p2"), under("k3", "a", "p3"), under("k4", "c", "p4")]
+    let revisions: [u64; 5] = [0, 1, 0, 2, 0]
+    let all = log.read(0, 100)?
+    if all.len() != 5 || log.watermark() != 5 { return false }
+    for i in 0..5u64 {
+        if all[i].offset != i || all[i].revision != revisions[i] || all[i].stream != want[i].stream || all[i].key != want[i].key || all[i].payload != want[i].payload { return false }
+    }
+    log.stream_head(b"a") == Option.Some(StreamHead { offset: 3, revision: 2 })
+        && log.stream_head(b"b") == Option.Some(StreamHead { offset: 2, revision: 0 })
+        && log.stream_head(b"c") == Option.Some(StreamHead { offset: 4, revision: 0 })
+}
+
+priv fn lines_of(log: SegmentLog) -> Vec<str> needs { std.sys.Fs } fails { ReadError } {
+    let all: Vec<str> = []
+    for r in log.read(0, 1000)? { all.push(std.text.from_utf8_lossy(r.payload)) }
+    all
+}
+
+// HISTORY.reopen, HISTORY.roll, KEY-LIFETIME.reopen, KEY-LIFETIME.rolled, KEY-SCOPE, KEY-CONFLICT.durable,
+// KEY-PARTIAL, RETRY-REGROUPED.durable, RETRY-UNKNOWN-4, DROP-CLOSE-FRAME.idle, ORACLE-10, GROUP-FORMATION.roll
+@timeout(ms: 120_000)
+test "a reopened log gives every answer that it gave before, and an idle session changes no file" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for (roll_bytes, log_filter) in [(1_000_000u64, segment_log.engine.FilterBuild.Off), (1, .Off), (1, .Background), (1, .Inline)] {
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log => append_originals(log)? }?
+            let before = segment_log.testing.files_in("/log")?
+            for _ in 0..2u64 {
+                let core = segment_log.engine.prepare("/log", Options { roll_bytes }, segment_log.engine.Limits { log_filter }, false)?
+                drive(move core) { log =>
+                    assert has_originals(log)?
+                    check_originals(log)?
+                }
+                assert segment_log.testing.difference(segment_log.testing.files_in("/log")?, before) == ""
+            }
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+                // None of the keys that were refused before was taken.
+                assert appended(send(log, [after(2, under("new", "a", "p5"))])?, [position(5, 3)])
+                assert matched(send(log, [under("new", "a", "p5"), under("k0", "a", "p0")])?, [position(5, 3), position(0, 0)])
+            }?
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+                assert lines_of(log)? == ["p0", "p1", "p2", "p3", "p4", "p5"]
+                assert appended(send(log, [after(3, under("k6", "a", "p6"))])?, [position(6, 4)])
+            }?
+            let found = segment_log.testing.survey("/log")?
+            assert found.wrong is .None && found.payloads.len() == 7 && !repeats_a_key(found)
+            // A session that wrote a group ends with a close frame, and no other session does.
+            if roll_bytes > 1 { assert found.segments.len() == 1 && found.segments[0].closes == 3 }
+            else {
+                // Each writer that rolled gives its epoch to the run before and to the new header.
+                assert found.segments[3].first_epoch == 2 && found.segments[3].last_epoch == 3 && found.segments[4].first_epoch == 3
+                assert found.segments.len() == 5 && segment_log.testing.difference([segment_log.testing.files_in("/log")?[0].clone()], [before[0].clone()]) == ""
+            }
+        }
+    }
+}
+
+// SEALED-OPEN, HISTORY.sealed, READER.recover, SEAL-ANSWERS, LOCK-RELEASE
+@timeout(ms: 120_000)
+test "a sealed log opens for reads only, twice at once, and changes no file" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for roll_bytes in [1_000_000u64, 1] {
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log => append_originals(log)? }?
+            // The seal comes in a later session than the records.
+            SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+                log.seal()?
+                assert has_originals(log)?
+            }?
+            let before = segment_log.testing.files_in("/log")?
+            SegmentLog.scoped("/log", Options { group_byte_cap: 200 }) { one =>
+                SegmentLog.scoped("/log", Options {}) { two =>
+                    answers_when_sealed(one)?
+                    answers_when_sealed(two)?
+                }?
+                assert refused_as(one, [under("k0", "a", "p0")]) == "sealed"
+                // What can never be valid is refused as that.
+                assert refused_as(one, []) == "invalid"
+                assert refused_as(one, [plain("z", BIG), plain("y", BIG), plain("x", BIG)]) == "too large"
+                assert one.poison_cause() is .None
+            }?
+            assert segment_log.testing.difference(segment_log.testing.files_in("/log")?, before) == ""
+            let reader = LogReader.open("/log")?
+            let all = try reader.read(0, 100)
+            reader.close()
+            assert all is .Ok(records) && records.len() == 5 && records[3].payload == b"p3"
+        }
+    }
+}
+
+priv fn answers_when_sealed(log: SegmentLog) needs { std.sys.Fs } fails { ReadError, SealError } {
+    assert has_originals(log)?
+    log.seal()?
+    log.seal()?
+}
+
+priv fn refused_as(log: SegmentLog, move records: Vec<NewRecord>) -> str needs { std.sys.Clock } {
+    try { log.append(Submit { records: move records })?.release(); "taken" } catch {
+        AppendError.Sealed => "sealed",
+        AppendError.Invalid(_) => "invalid",
+        AppendError.TooLarge => "too large",
+        AppendError.Poisoned => "poisoned",
+        _ => "other",
+    }
+}
+
+// DROP-CLOSE-FRAME.empty, DROP-CLOSE-FRAME.idle, SEAL-EMPTY, HISTORY.sealed
+@timeout(ms: 120_000)
+test "a log without a record can be closed, opened, used and sealed" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", Options {}) { log => assert log.watermark() == 0 }?
+        let empty = segment_log.testing.files_in("/log")?
+        assert segment_log.testing.scan(empty[0].bytes).closes == 1
+        SegmentLog.scoped("/log", Options {}) { log => assert log.read(0, 9)?.len() == 0 && log.stream_head(b"a") is .None }?
+        assert segment_log.testing.difference(segment_log.testing.files_in("/log")?, empty) == ""
+        assert reader_word(true) == "NotSealed"
+        SegmentLog.scoped("/log", Options {}) { log => log.seal()? }?
+        SegmentLog.scoped("/log", Options {}) { log => assert log.watermark() == 0 && refused_as(log, [plain("a", "x")]) == "sealed" }?
+        assert segment_log.testing.survey("/log")?.segments[0].sealed
+
+        let _ = std.sim.Disk.run(.Reset)?
+        SegmentLog.scoped("/log", Options {}) { _ => () }?
+        SegmentLog.scoped("/log", Options {}) { log => assert appended(send(log, [plain("a", "x")])?, [position(0, 0)]) }?
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && found.payloads == ["x"] && found.segments[0].closes == 2
+    }
+}
+
+/// The operations so far that `eio_at` counts. The disk's edges are more: the first open has 3 that no such
+/// fault meets, and each roll one (found by trial).
+priv fn file_changes(rolls: u64) -> u64 needs { std.sim.Disk } fails { std.sys.IoError } { disk_edges()? - rolls - 3 }
+
+/// How the group that follows the originals goes wrong.
+priv enum Loss { Write, HalfWrite, Flush, FlushAndDrop }
+
+/// The writes before that group: the header, three groups and a close frame, which the next open writes again.
+priv const WRITES: u64 = 6
+
+// RETRY-UNKNOWN-1, RETRY-UNKNOWN-2, RETRY-UNKNOWN-3, RETRY-UNKNOWN-5, RETRY-UNKNOWN-6, RETRY-UNKNOWN-7,
+// RETRY-UNKNOWN-8, KEY-LIFETIME.torn,
+// KEY-CONFLICT-CRASH, KEY-PARTIAL-CRASH, RETRY-PENDING-FAIL.recover, ORACLE-7.write, ORACLE-7.recover,
+// GROUP-FORMATION.late.recover, ACK-DELIVERY.crash, POISON-CAUSE.reopen, POISON-SEAL.poisoned, DROP.poisoned,
+// DROP-CLOSE-FRAME.rewrite, RECOVERY.failedflush, ORACLE-2, ORACLE-3, ORACLE-9, ACK-DELIVERY.fail, REV-EXPECTED.fixed
+@timeout(ms: 120_000)
+test "after a failed group and a power cut, a retry finds the whole submit or none of it" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let kept: u64 = 0
+        let lost: u64 = 0
+        for loss in [Loss.Write, .HalfWrite, .Flush, .FlushAndDrop] {
+            for cut in [false, true] {
+                let _ = std.sim.Disk.run(.Reset)?
+                SegmentLog.scoped("/log", Options {}) { log => append_originals(log)? }?
+                SegmentLog.scoped("/log", Options {}) { log =>
+                    // The group's write is the next change of the disk.
+                    let next = file_changes(0)? + 1
+                    std.sim.Disk.faults(match loss {
+                        .Write => std.sim.SimFsFaults { eio_at: next, space: 0, ordered_volatile: true, subsector_tear: true },
+                        .HalfWrite => std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: WRITES + 1, ordered_volatile: true, subsector_tear: true },
+                        .Flush => std.sim.SimFsFaults { eio_at: next + 1, space: 0, ordered_volatile: true, subsector_tear: true },
+                        // The file system also forgets what it could not flush.
+                        .FlushAndDrop => std.sim.SimFsFaults { eio_at: next + 1, space: 0, drop_dirty_on_sync_eio: true, ordered_volatile: true, subsector_tear: true },
+                    })
+                    let answers = send_all(log, [
+                        [under("n0", "n", "q0"), after(0, under("n1", "n", "q1"))]
+                        [under("m0", "m", "q2"), plain("u", "q3")]
+                        // These are refused, or wait for the group. None may ever be on the disk.
+                        [under("k0", "a", "changed")]
+                        [under("n0", "n", "q0"), under("k2", "b", "p2")]
+                        [after(9, under("w", "a", "wrong"))]
+                    ])?
+                    std.r#test.assert_msg(answers == ["indeterminate", "indeterminate", "conflict", "indeterminate", "other"], "${match loss { .Write => "write", .HalfWrite => "half", .Flush => "flush", .FlushAndDrop => "drop" }}: ${answers[0]} ${answers[1]} ${answers[2]} ${answers[3]}")
+                    for _ in 0..2u64 { assert (try log.seal()) == Result.Err(SealError.Poisoned) }
+                    assert refused_as(log, [plain("z", "z")]) == "poisoned"
+                    // Only what was acknowledged is shown.
+                    assert has_originals(log)?
+                }?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+                if cut { let _ = std.sim.Disk.run(.CutCrash { seed })? }
+                let survives = segment_log.testing.survey("/log")?.payloads.len() == 9
+                if survives { kept += 1 } else { lost += 1 }
+                if !cut { std.r#test.assert_msg(survives == (loss is .Flush), "without a power cut the group survives: $survives") }
+
+                SegmentLog.scoped("/log", Options {}) { log =>
+                    assert log.watermark() == (if survives { 9 } else { 5 })
+                    if survives {
+                        assert matched(send(log, [under("n0", "n", "q0"), after(0, under("n1", "n", "q1"))])?, [position(5, 0), position(6, 1)])
+                        // Regrouped, and with changed bytes.
+                        assert matched(send(log, [under("n1", "n", "q1"), under("k2", "b", "p2")])?, [position(6, 1), position(2, 0)])
+                        assert send(log, [under("n1", "n", "x")])? == Result.Err(.KeyConflict { index: 0 })
+                        assert send(log, [under("m0", "m", "q2"), plain("u", "q3")])? == Result.Err(.PartialRetry)
+                        // Without a key only the revision says that it is there, and a new one repeats it.
+                        assert send(log, [plain("u", "q3")])? == Result.Err(.WrongRevision { index: 0, actual: .Some(0) })
+                        assert appended(send(log, [after(0, plain("u", "q3"))])?, [position(9, 1)])
+                    } else {
+                        assert log.stream_head(b"n") is .None && log.stream_head(b"u") is .None
+                        // Some of a regrouped retry's records are there.
+                        assert send(log, [under("n0", "n", "q0"), under("k2", "b", "p2")])? == Result.Err(.PartialRetry)
+                        assert appended(send(log, [under("n0", "n", "q0"), after(0, under("n1", "n", "q1"))])?, [position(5, 0), position(6, 1)])
+                        assert appended(send(log, [under("m0", "m", "q2"), plain("u", "q3")])?, [position(7, 0), position(8, 0)])
+                        // Now only the keyed one of them is a proof.
+                        assert send(log, [under("m0", "m", "q2"), plain("v", "q3")])? == Result.Err(.PartialRetry)
+                        assert appended(send(log, [after(0, plain("u", "q3"))])?, [position(9, 1)])
+                    }
+                    check_after_unknown(log)?
+                }?
+                let _ = std.sim.Disk.run(.CutCrash { seed: seed + 1 })?
+                SegmentLog.scoped("/log", Options {}) { log => check_after_unknown(log)? }?
+                let found = segment_log.testing.survey("/log")?
+                assert found.wrong is .None && found.payloads == ["p0", "p1", "p2", "p3", "p4", "q0", "q1", "q2", "q3", "q3"] && !repeats_a_key(found)
+            }
+        }
+        // Without a power cut the flush leaves the group and each failed write leaves none.
+        assert kept >= 1 && lost >= 2
+    }
+}
+
+priv fn check_after_unknown(log: SegmentLog) needs { std.sys.Fs, std.sys.Clock } fails { AppendError, ReadError } {
+    assert lines_of(log)? == ["p0", "p1", "p2", "p3", "p4", "q0", "q1", "q2", "q3", "q3"]
+    assert matched(send(log, [under("n0", "n", "q0"), under("m0", "m", "q2"), under("k0", "a", "p0")])?, [position(5, 0), position(7, 0), position(0, 0)])
+}
+
+// KEY-LIFETIME.crashseal, KEY-FRAMES-CRASH.keys, KEY-COLLISION.new, KEY-COLLISION.recover, KEY-FRAMES-CRASH.failedflush,
+// ROLL-BOUNDED.sealerfail, POISON-CAUSE.roll
+@inline
+priv fn keys_after_a_torn_roll(mask: u64, seed: u64) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError } {
+    let rebuilt: u64 = 0
+    let limits = segment_log.engine.Limits { key_hash_mask: mask, log_filter: .Off }
+    let first: Vec<NewRecord> = [under("k0", "a", "p0"), under("k1", "b", "p1"), under("k2", "c", "p2")]
+    // The writes and flushes of the group that rolls, of the new segment, and of the closing run.
+    for step in 1..14u64 {
+        let _ = std.sim.Disk.run(.Reset)?
+        let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, limits, false)?
+        let second = false
+        drive(move core) { log =>
+            assert appended(send(log, first.clone())?, [position(0, 0), position(1, 0), position(2, 0)])
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: file_changes(0)? + step, space: 0, ordered_volatile: true, subsector_tear: true })
+            second = send(log, [under("k3", "d", "p3")])? is .Ok(_)
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+        let _ = std.sim.Disk.run(.CutCrash { seed: seed + step })?
+        if segment_log.testing.survey("/log")?.pending { rebuilt += 1 }
+        for _ in 0..2u64 {
+            let core = segment_log.engine.prepare("/log", Options { roll_bytes: 1 }, limits, false)?
+            drive(move core) { log =>
+                assert matched(send(log, first.clone())?, [position(0, 0), position(1, 0), position(2, 0)])
+                assert send(log, [under("k1", "b", "x")])? == Result.Err(.KeyConflict { index: 0 })
+                let again = send(log, [under("k3", "d", "p3")])?
+                assert again == Result.Ok(Committed { records: [position(3, 0)], deduplicated: true }) || (!second && appended(again, [position(3, 0)]))
+                second = true
+                // Another key, which may share its hash with all of them.
+                let new = send(log, [under("n", "e", "p4")])?
+                assert new is .Ok(c) && c.records == [position(4, 0)]
+            }
+        }
+        assert segment_log.testing.survey("/log")?.payloads == ["p0", "p1", "p2", "p3", "p4"]
+    }
+    assert rebuilt >= 2
+}
+
+@timeout(ms: 120_000)
+test "keys stay known when an open writes the closing run that a crash took" (seed: u64) {
+    provide { segment_log.testing.Machine } { keys_after_a_torn_roll(std.u64.MAX, seed)? }
+}
+
+@timeout(ms: 120_000)
+test "keys that share a hash stay known when an open writes the closing run that a crash took" (seed: u64) {
+    provide { segment_log.testing.Machine } { keys_after_a_torn_roll(0, seed)? }
+}
+
+// REV-EXPECTED.atomic, ADM-SIZE.retry
+@timeout(ms: 120_000)
+test "a refused submit leaves nothing for the next session, and a retry must fit its limits" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", Options {}) { log =>
+            append_originals(log)?
+            assert send(log, [under("f0", "f", "x"), after(0, under("f1", "f", "x")), after(2, under("f2", "a", "x")), after(7, under("f3", "a", "x"))])? == Result.Err(.WrongRevision { index: 3, actual: .Some(3) })
+        }?
+        let _ = std.sim.Disk.run(.CutCrash { seed })?
+        SegmentLog.scoped("/log", Options {}) { log =>
+            assert has_originals(log)? && log.stream_head(b"f") is .None
+            assert appended(send(log, [under("f0", "f", "y"), after(0, under("f1", "f", "y")), after(2, under("f2", "a", "y"))])?, [position(5, 0), position(6, 1), position(7, 3)])
+            assert appended(send(log, [under("big", "g", BIG)])?, [position(8, 0)])
+        }?
+        // The record is there, but no submit of its size can be looked up.
+        SegmentLog.scoped("/log", Options { group_byte_cap: 100 }) { log =>
+            assert refused_as(log, [under("big", "g", BIG)]) == "too large"
+            assert matched(send(log, [under("k0", "a", "p0")])?, [position(0, 0)])
+        }?
+        SegmentLog.scoped("/log", Options { pending_byte_budget: 1 }) { log => assert refused_as(log, [under("k0", "a", "p0")]) == "too large" }?
+        SegmentLog.scoped("/log", Options {}) { log => assert matched(send(log, [under("big", "g", BIG)])?, [position(8, 0)]) }?
+    }
+}
+
+/// A wall clock that says what the test sets.
+layer SetClock(ms: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (std.sync.Shared.with(ms) { t => t.load(.Acquire) } * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn times_of(found: segment_log.testing.Survey) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for s in found.segments { all.append_cloned(s.times) }
+    all
+}
+
+// FORMAT-APPEND-TIME, FORMAT-APPEND-TIME.crash
+/// Three sessions whose clock steps back. The second one ends when write or flush `step` after its first
+/// group fails, and the power is cut. Returns whether that left a newest segment without a group.
+@inline
+priv fn times_after_a_fault(roll_bytes: u64, step: u64, seed: u64) -> bool needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let clock = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release_with(move clock) { move _ => () }
+    let no_group = false
+    let kept: u64 = 0
+    provide { SetClock(clock) } {
+        SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+            for (i, time) in [(0u64, 5000u64), (1, 3000), (2, 7000)] {
+                std.sync.Shared.with(clock) { t => t.store(time, .Release) }
+                assert send(log, [plain("s$i", "$i")])? is .Ok(_)
+            }
+        }?
+        std.sync.Shared.with(clock) { t => t.store(1000, .Release) }
+        SegmentLog.scoped("/log", Options { roll_bytes }) { log =>
+            assert send(log, [plain("s3", "3")])? is .Ok(_)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: file_changes(if roll_bytes == 1 { 3 } else { 0 })? + step, space: 0, ordered_volatile: true, subsector_tear: true })
+            let _ = send(log, [plain("s4", "4")])?
+        }?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+        let _ = std.sim.Disk.run(.CutCrash { seed })?
+        let left = segment_log.testing.survey("/log")?
+        kept = left.payloads.len()
+        no_group = left.segments[left.segments.len() - 1].groups.len() == 0
+        SegmentLog.scoped("/log", Options { roll_bytes }) { log => assert send(log, [plain("t", "5")])? is .Ok(_) }?
+        std.sync.Shared.with(clock) { t => t.store(9000, .Release) }
+        SegmentLog.scoped("/log", Options { roll_bytes }) { log => assert send(log, [plain("u", "6")])? is .Ok(_) }?
+    }
+    let want: Vec<u64> = if kept == 4 { [5000, 5000, 7000, 7000, 7000, 9000] } else { [5000, 5000, 7000, 7000, 7000, 7000, 9000] }
+    std.r#test.assert_msg(kept >= 4 && times_of(segment_log.testing.survey("/log")?) == want, "roll $roll_bytes, step $step: other times")
+    no_group
+}
+
+/// The times of a log whose newest segment is empty, after one more append with the clock at 1000. The
+/// segment before has its newest group on the stream that its footer names first.
+priv fn times_after_two_streams() -> Vec<u64> needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let d = segment_log.testing.draft(0, 1)
+    for (stream, revision, time) in [("a", 0u64, 2000u64), ("b", 0, 3000), ("a", 1, 7000)] {
+        let name = segment_log.testing.bytes(stream)
+        let position = d.file.len()
+        let encoded = try segment_log.codec.encode_group(d.log, 1, d.next, time, [segment_log.codec.Entry { stream: name.view_of(), key: .None, payload: b"p", revision }], mut d.file)
+        assert encoded.is_ok()
+        d.tails.insert(name.clone(), segment_log.engine.Tail { revision, offset: d.next, position })
+        d.next += 1
+    }
+    let at = d.roll(1)
+    let streams = d.file.view_range(at[2] + segment_log.codec.ENVELOPE_LEN + segment_log.codec.FOOTER_HEADER_LEN, at[3])
+    let cursor: u64 = 0
+    let first = segment_log.codec.next_tail(streams, mut cursor)
+    let last = segment_log.codec.next_tail(streams, mut cursor)
+    assert cursor == streams.len() && first.last_position > last.last_position
+    segment_log.testing.install("/log", [d.whole(), segment_log.testing.draft(3, 1).whole()])?
+    let clock = std.sync.Shared.new(std.sync.Atomic.new(1000u64))
+    defer std.sync.Shared.release_with(move clock) { move _ => () }
+    provide { SetClock(clock) } {
+        SegmentLog.scoped("/log", Options {}) { log => assert send(log, [plain("t", "3")])? is .Ok(_) }?
+    }
+    times_of(segment_log.testing.survey("/log")?)
+}
+
+@timeout(ms: 120_000)
+test "the append time never goes back, over rolls, faults, power cuts and reopens" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for step in 1..3u64 { let _ = times_after_a_fault(1_000_000, step, seed)? }
+        let without_group: u64 = 0
+        for step in 1..13u64 { if times_after_a_fault(1, step, seed + step)? { without_group += 1 } }
+        assert without_group >= 1
+        assert times_after_two_streams()? == [2000, 3000, 7000, 7000]
+    }
+}
+
+// COUNTER-EXHAUSTION.last, COUNTER-EXHAUSTION.sealed
+@timeout(ms: 120_000)
+test "the writer at the last epoch commits and closes, and no writer comes after it" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for seals in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let d = segment_log.testing.draft(0, 1)
+            d.group(std.u64.MAX - 1, 1, true)
+            segment_log.testing.install("/log", [d.whole()])?
+            SegmentLog.scoped("/log", Options {}) { log =>
+                assert appended(send(log, [plain("t", "last")])?, [position(1, 0)])
+                if seals { log.seal()? }
+            }?
+            let before = segment_log.testing.files_in("/log")?
+            assert segment_log.testing.scan(before[0].bytes).last_epoch == std.u64.MAX
+            if seals {
+                SegmentLog.scoped("/log", Options {}) { log => assert lines_of(log)? == ["p0", "last"] }?
+            } else {
+                assert (try { SegmentLog.scoped("/log", Options {}) { _ => () }?; "" } catch { OpenError.Exhausted => "Exhausted", _ => ? }) == "Exhausted"
+            }
+            assert segment_log.testing.difference(segment_log.testing.files_in("/log")?, before) == ""
+        }
+    }
+}
+
+// ORACLE-13.badframe
+@timeout(ms: 120_000)
+test "a damaged group in an older segment fails its reads and no other, and the log goes on" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for zeros in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let a = segment_log.testing.draft(0, 1)
+            a.group(1, 2, true)
+            if zeros { for i in 0..40u64 { a.file.set(segment_log.codec.HEADER_LEN + i, 0) } } else { a.flip(segment_log.codec.HEADER_LEN + 45) }
+            let _ = a.roll(1)
+            let b = segment_log.testing.draft(2, 1)
+            b.group(1, 1, true)
+            segment_log.testing.install("/log", [a.whole(), b.whole()])?
+            SegmentLog.scoped("/log", Options {}) { log =>
+                assert log.watermark() == 3
+                assert (try log.read(0, 10)) == Result.Err(ReadError.Corrupt { segment: 0, position: segment_log.codec.HEADER_LEN })
+                let rest = log.read(2, 10)?
+                assert rest.len() == 1 && rest[0].payload == b"p2"
+                assert appended(send(log, [plain("t", "3")])?, [position(3, 0)])
+                assert log.poison_cause() is .None
+            }?
+        }
+    }
+}
+
+/// Random submits against the model of key_model_tests.blood, over sessions that end in a close, a kill
+/// after the last answer, or a power cut.
+priv fn follow_model_across_opens(log_filter: segment_log.engine.FilterBuild, rolls: Vec<u64>, seed: u64) needs { std.r#test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, OpenError, AppendError, ReadError, std.tasks.Cancelled } {
+    let state = seed * 1000 + 17
+    let met = Met {}
+    for roll_bytes in rolls {
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+        let key_hash_mask: u64 = [std.u64.MAX, 1, 0][draw(mut state, 3)]
+        let m = KeyModel { keys: Map.new(), heads: Map.new(), payloads: [] }
+        for session in 0..5u64 {
+            let core = segment_log.engine.prepare("/log", Options { roll_bytes }, segment_log.engine.Limits { key_hash_mask, log_filter }, false)?
+            // Everything that follows the last answer is lost, or not: the close frame, or a closing run.
+            let ending = draw(mut state, 3)
+            drive(move core) { log =>
+                std.r#test.assert_msg(lines_of(log)? == m.payloads, "session $session, roll $roll_bytes: other records")
+                for (stream, revision) in m.heads.entries() {
+                    let head = log.stream_head(segment_log.testing.bytes(stream))
+                    std.r#test.assert_msg(head is .Some(h) && h.revision == revision, "session $session: another head of $stream")
+                }
+                let one = follow_model(log, mut m, mut state, 4)?
+                met.appended += one.appended
+                met.matched += one.matched
+                met.conflicts += one.conflicts
+                met.partial += one.partial
+                if ending > 0 { let _ = std.sim.Disk.run(.Cut { at: 1 + draw(mut state, 3), before: draw(mut state, 2) == 0 })? }
+            }
+            if ending > 0 { let _ = std.sim.Disk.run(.CutCrash { seed: seed + session })? }
+        }
+        let found = segment_log.testing.survey("/log")?
+        assert found.payloads == m.payloads && !repeats_a_key(found)
+        if key_hash_mask == std.u64.MAX { assert found.wrong is .None }
+    }
+    std.r#test.assert_msg(met.appended > 3 * rolls.len() && met.matched > rolls.len() && met.partial > rolls.len(), "${met.appended} ${met.matched} ${met.conflicts} ${met.partial}")
+}
+
+// MODEL, ORACLE-1, ORACLE-10, ORACLE-12
+@timeout(ms: 120_000)
+test "random submits over closes, power cuts and reopens get the answers of a model" (seed: u64) {
+    provide { segment_log.testing.Machine } { follow_model_across_opens(.Off, [1, 200, 1_000_000], seed)? }
+}
+
+@timeout(ms: 120_000)
+test "random submits over closes, power cuts and reopens get the answers of a model, with the log's key filter" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } { follow_model_across_opens(.Background, [if seed % 2 == 0 { 1 } else { 200 }], seed)? }
+}
+
+// SEAL-CRASH, SEAL-EMPTY.crash, POISON-SEAL.after
+@timeout(ms: 120_000)
+test "after a failed seal the log is sealed only if its whole end is there, and keeps its records and keys" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let whole: u64 = 0
+        for records in [false, true] {
+            // Footer, seal frame, locator, and their flush.
+            for step in 1..5u64 {
+                for cut in [false, true] {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    SegmentLog.scoped("/log", Options {}) { log =>
+                        if records { append_originals(log)? }
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: file_changes(0)? + step, space: 0, ordered_volatile: true, subsector_tear: true })
+                        std.r#test.assert_msg((try log.seal()) == Result.Err(SealError.Poisoned), "step $step, records $records: the seal went on")
+                        assert refused_as(log, [plain("z", "z")]) == "poisoned"
+                        if records { assert has_originals(log)? }
+                    }?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+                    if cut { let _ = std.sim.Disk.run(.CutCrash { seed: seed + step })? }
+                    let ended = segment_log.testing.survey("/log")?.segments[0].sealed
+                    std.r#test.assert_msg(step == 4 || !ended, "step $step, records $records, cut $cut: sealed")
+                    if ended { whole += 1 }
+                    if step == 4 && !cut { assert ended }
+                    SegmentLog.scoped("/log", Options {}) { log =>
+                        if records { assert has_originals(log)? } else { assert log.watermark() == 0 }
+                        if ended { assert refused_as(log, [plain("z", "z")]) == "sealed" } else {
+                            if records { check_originals(log)? }
+                            assert send(log, [plain("z", "z")])? is .Ok(_)
+                        }
+                    }?
+                }
+            }
+        }
+        assert whole >= 2
+    }
+}
+
+// POISON-LOOKUP.sealedpage, POISON-LOOKUP.entry
+@timeout(ms: 120_000)
+test "a log that a bad key index stopped opens again with every record, and stops again only at that key" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        SegmentLog.scoped("/log", FOUR) { log => append_segments(log)? }?
+        let l = layout_of(2)?
+        overwrite(segment_file(2), l.pages + 3, flipped(l, l.pages + 3))?
+        for _ in 0..2u64 {
+            SegmentLog.scoped("/log", FOUR) { log =>
+                assert log.watermark() == 8 && log.read(0, 100)?.len() == 8
+                assert matched(send(log, [under("last", "e", "7")])?, [position(7, 0)])
+                assert send(log, [after(0, under("s1c", "c", "4"))])? is .Err(_)
+                assert log.poison_cause() == Option.Some(PoisonCause.Corrupt { segment: 2, position: l.pages })
+                assert refused_as(log, [plain("z", "z")]) == "poisoned"
+            }?
+        }
+        overwrite(segment_file(2), l.pages + 3, [l.file[l.pages + 3]])?
+        SegmentLog.scoped("/log", FOUR) { log => assert matched(send(log, [after(0, under("s1c", "c", "4"))])?, [position(4, 1)]) }?
+        assert segment_log.testing.survey("/log")?.payloads.len() == 8
+    }
+}
+
+// REV-EXPECTED.many
+@timeout(ms: 120_000)
+test "a group over many old and new streams is there whole after a power cut, or not at all" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for crash in 0..4u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            SegmentLog.scoped("/log", Options {}) { log =>
+                let first: Vec<NewRecord> = []
+                for i in 0..60u64 { first.push(plain("s$i", "old")) }
+                assert send(log, first)? is .Ok(_)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: file_changes(0)? + 2, space: 0, ordered_volatile: true, subsector_tear: true })
+                // Every third old stream goes on, twice, and ten are new.
+                let mixed: Vec<NewRecord> = []
+                for i in 0..20u64 { mixed.push(after(0, plain("s${3 * i}", "one"))); mixed.push(after(1, plain("s${3 * i}", "two"))) }
+                for i in 60..70u64 { mixed.push(plain("s$i", "new")) }
+                assert send(log, mixed)? == Result.Err(.Indeterminate)
+            }?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+            let _ = std.sim.Disk.run(.CutCrash { seed: 4 * seed + crash })?
+            SegmentLog.scoped("/log", Options {}) { log =>
+                let whole = log.watermark() == 110
+                assert whole || log.watermark() == 60
+                for i in 0..70u64 {
+                    let head = log.stream_head(segment_log.testing.bytes("s$i"))
+                    let want: Option<u64> = if i < 60 { if whole && i % 3 == 0 { .Some(2) } else { .Some(0) } } else if whole { .Some(0) } else { .None }
+                    assert (if head is .Some(h) { Option<u64>.Some(h.revision) } else { Option<u64>.None }) == want
+                }
+            }?
+        }
+    }
+}
+
+/// Appends until the log is sealed. Returns the payloads that were acknowledged.
+priv fn until_sealed(log: SegmentLog, name: str) -> Vec<str> needs { std.sys.Clock } {
+    let acked: Vec<str> = []
+    for i in 0..40u64 {
+        let done = try { log.append(segment_log.testing.single(name, i, "$name$i"))?.wait()?; true } catch { AppendError.Sealed => return acked, _ => false }
+        // Whatever was accepted before the seal is committed by it.
+        assert done
+        acked.push("$name$i")
+    }
+    acked
+}
+
+// SEAL-RACE
+@timeout(ms: 120_000)
+test "a reopened log has exactly the records that were acknowledged while it was sealed" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let acked: Vec<str> = []
+        SegmentLog.scoped("/log", Options { roll_bytes: 300, linger: std.time.Duration { ns: 100_000 } }) { log =>
+            scope {
+                let a = fork { until_sealed(log, "a") }
+                let b = fork { until_sealed(log, "b") }
+                let s = fork { std.tasks.fiber_sleep(1_000_000 * (seed % 8 + 1)); (try log.seal()).is_ok() }
+                acked.append_move(std.tasks.Task.join_ok(move a))
+                acked.append_move(std.tasks.Task.join_ok(move b))
+                assert std.tasks.Task.join_ok(move s)
+            }
+        }?
+        SegmentLog.scoped("/log", Options {}) { log =>
+            let there = lines_of(log)?
+            there.sort()
+            acked.sort()
+            assert there == acked && refused_as(log, [plain("z", "z")]) == "sealed"
+        }?
+    }
+}
+
+// A reopened writer goes on counting what its segment holds. An open refuses a segment with more
+// streams or keys than these limits, so one submit too many would make the log unopenable.
+test "a reopened writer counts the streams that its segment holds towards the footer limit" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let limits = segment_log.engine.Limits { footer_body: segment_log.codec.FOOTER_HEADER_LEN + 3 * 30 }
+        for i in 0..8u64 {
+            let core = segment_log.engine.prepare("/log", Options {}, limits, false)?
+            drive(move core) { log => let _ = log.append(segment_log.testing.single("t$i", 0, "p$i"))?.wait()? }
+        }
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && spans(found) == [(0, 3), (3, 3), (6, 2)]
+    }
+}
+
+test "a reopened writer counts the keys that its segment holds towards the key limit" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let limits = segment_log.engine.Limits { keyed_records: 3 }
+        for i in 0..8u64 {
+            let core = segment_log.engine.prepare("/log", Options {}, limits, false)?
+            drive(move core) { log => append_each(log, i, 1)? }
+        }
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && spans(found) == [(0, 3), (3, 3), (6, 2)]
+    }
+}

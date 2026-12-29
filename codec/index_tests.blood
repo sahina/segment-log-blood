@@ -1,0 +1,273 @@
+// The key filter and the key index pages.
+namespace segment_log.codec
+
+priv fn index_log() -> LogId {
+    LogId.new([5; 16])
+}
+
+priv struct Built {
+    bytes: std.bytes.Bytes
+    filter_len: u64
+    keys: Vec<KeyEntry>
+}
+
+priv fn build(log: LogId, segment_base: u64, filter_at: u64, move keys: Vec<KeyEntry>) -> Built fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let count = keys.len()
+    let filter_len = encode_key_frames(log, segment_base, 1, 1, filter_at, mut keys.items.slice_mut(0, count), mut bytes)?
+    Built { bytes, filter_len, keys }
+}
+
+priv fn filter_of(log: LogId, built: Built) -> KeyFilter fails { Error } {
+    let frame = decode(log, built.bytes.view_range(0, built.filter_len))?
+    let .KeyFilter { count, filter, padding: _ } = frame.body else { fail .Kind }
+    KeyFilter.load(count, filter)
+}
+
+priv fn pages_of(log: LogId, built: Built) -> Vec<u8> fails { Error } {
+    let frame = decode(log, built.bytes.view_range(built.filter_len, built.bytes.len()))?
+    let .KeyIndex { count: _, pages } = frame.body else { fail .Kind }
+    pages.to_vec()
+}
+
+priv fn page_error(log: LogId, segment_base: u64, page: [u8], number: u64, count: u64, fence: u64) -> Option<Error> {
+    try {
+        let _ = decode_page(log, segment_base, page, number, count, fence)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+/// `low` distinct hashes, then `same` entries of one hash, then `high` distinct hashes.
+priv fn spread(low: u64, same: u64, high: u64) -> Vec<KeyEntry> {
+    let keys: Vec<KeyEntry> = []
+    for i in 0..low {
+        keys.push(KeyEntry { hash: i + 1, position: i.to_u32(), record: 0 })
+    }
+    for i in 0..same {
+        keys.push(KeyEntry { hash: 1000000, position: (100 + i).to_u32(), record: 0 })
+    }
+    for i in 0..high {
+        keys.push(KeyEntry { hash: 1000001 + i, position: i.to_u32(), record: 0 })
+    }
+    keys
+}
+
+test "every key is found, also when one hash spans pages" {
+    let log = index_log()
+    let shapes: [(u64, u64, u64); 3] = [(250, 20, 330), (10, 520, 70), (255, 1, 0)]
+    for shape in shapes {
+        let built = build(log, 300, 64, spread(shape.0, shape.1, shape.2))?
+        let filter = filter_of(log, built)?
+        let pages = pages_of(log, built)?
+        let count = shape.0 + shape.1 + shape.2
+        assert filter.count() == count
+        assert pages.len() == PAGE_SIZE * page_count(count)
+        for key in built.keys {
+            assert filter.may_contain(key.hash)
+        }
+        let range = filter.index_pages(1000000)
+        // The last page whose fence is below the hash. With 255 lower hashes, the hash is the
+        // fence of page 1, and the lookup still starts in page 0.
+        assert range.from == (if shape.0 == PAGE_ENTRIES { 0 } else { shape.0 / PAGE_ENTRIES })
+        assert range.to == (shape.0 + shape.1 - 1) / PAGE_ENTRIES + 1
+        let found: u64 = 0
+        for number in range.from..range.to {
+            let at = number * PAGE_SIZE
+            let page = decode_page(log, 300, pages[at..at + PAGE_SIZE], number, count, filter.fence(number))?
+            let i = page.lower_bound(1000000)
+            while i < page.len() && page.entry(i).hash == 1000000 {
+                found += 1
+                i += 1
+            }
+        }
+        assert found == shape.1
+        assert filter.index_pages(0) == Pages { from: 0, to: 1 }
+        assert filter.index_pages(std.u64.MAX).to == page_count(count)
+    }
+}
+
+test "the filter rarely answers maybe for an absent hash" {
+    let log = index_log()
+    let keys: Vec<KeyEntry> = []
+    for i in 0..1000u64 {
+        keys.push(KeyEntry { hash: hash_of(i), position: i.to_u32(), record: 0 })
+    }
+    let built = build(log, 0, 64, move keys)?
+    let filter = filter_of(log, built)?
+    assert filter.memory_bytes() == 8 * 4 + 64 * 32
+    for i in 0..1000u64 {
+        assert filter.may_contain(hash_of(i))
+    }
+    let hits: u64 = 0
+    for i in 1000..11000u64 {
+        if filter.may_contain(hash_of(i)) { hits += 1 }
+    }
+    assert hits < 100
+}
+
+priv fn hash_of(i: u64) -> u64 {
+    i.wrapping_mul(0x9e3779b97f4a7c15) ^ (i << 40)
+}
+
+test "no keyed record: two bare frames and a filter that holds nothing" {
+    let log = index_log()
+    let built = build(log, 0, 65, [])?
+    assert built.filter_len == 32 && built.bytes.len() == 64
+    let filter = filter_of(log, built)?
+    assert !filter.may_contain(0) && !filter.may_contain(std.u64.MAX) && filter.touch(7) == 0
+    assert filter.index_pages(7) == Pages { from: 0, to: 0 }
+}
+
+test "key index pages start on a 4 KiB boundary" {
+    let log = index_log()
+    let positions: [u64; 7] = [64, 65, 4000, 4095, 4096, 1048576, 4294967295]
+    for filter_at in positions {
+        let built = build(log, 0, filter_at, spread(300, 0, 0))?
+        assert (filter_at + built.filter_len + ENVELOPE_LEN + BODY_HEADER_LEN) % PAGE_SIZE == 0
+        let frame = decode(log, built.bytes.view_range(0, built.filter_len))?
+        let .KeyFilter { count, filter: _, padding } = frame.body else { assert false; return }
+        assert padding == filter_padding(filter_at, count) && padding < PAGE_SIZE
+    }
+}
+
+test "repeats and too many keys are refused, and append nothing" {
+    let log = index_log()
+    let out = std.bytes.Bytes.new()
+    let repeat: Vec<KeyEntry> = [
+        KeyEntry { hash: 1, position: 64, record: 0 },
+        KeyEntry { hash: 2, position: 64, record: 0 },
+        KeyEntry { hash: 1, position: 64, record: 0 },
+    ]
+    let order = try {
+        let _ = encode_key_frames(log, 0, 1, 1, 64, mut repeat.items.slice_mut(0, 3), mut out)?
+        false
+    } catch {
+        e => e == .Order
+    }
+    assert order
+    let many: Vec<KeyEntry> = Vec.filled(KEYED_RECORD_LIMIT + 1, KeyEntry { hash: 0, position: 0, record: 0 })
+    let counted = try {
+        let _ = encode_key_frames(log, 0, 1, 1, 64, mut many.items.slice_mut(0, many.len()), mut out)?
+        false
+    } catch {
+        e => e == .Count
+    }
+    assert counted && out.len() == 0
+}
+
+test "a page's CRC catches a flipped bit and a page out of place" {
+    let log = index_log()
+    let built = build(log, 300, 64, spread(300, 0, 0))?
+    let pages = pages_of(log, built)?
+    let page = pages.view_of()[0..PAGE_SIZE]
+    assert page_error(log, 300, page, 0, 300, 1) == .None
+    for at in 0..PAGE_SIZE {
+        let changed = std.bytes.Bytes.new()
+        changed.push_bytes(page)
+        let one: u8 = 1
+        changed.set(at, changed.byte(at) ^ (one << (at % 8).to_u8()))
+        assert page_error(log, 300, changed.view_of(), 0, 300, 1) == .Some(.Crc)
+    }
+    assert page_error(log, 300, page, 1, 300, 1) == .Some(.Crc)
+    assert page_error(log, 0, page, 0, 300, 1) == .Some(.Crc)
+    assert page_error(LogId.new([9; 16]), 300, page, 0, 300, 1) == .Some(.Crc)
+    assert page_error(log, 300, page, 2, 300, 1) == .Some(.Count)
+    assert page_error(log, 300, page, 0, 300, 2) == .Some(.Fence)
+    assert page_error(log, 300, pages.view_of()[0..PAGE_SIZE - 1], 0, 300, 1) == .Some(.Length)
+}
+
+/// The error of `page` with byte `at` set to `value` and the page's CRC made right again.
+priv fn tampered_page(log: LogId, page: [u8], number: u64, at: u64, value: u8, fence: u64) -> Option<Error> {
+    let changed = std.bytes.Bytes.new()
+    changed.push_bytes(page)
+    changed.set(at, value)
+    let crc = log.page_crc(0, number, changed.view_of())
+    changed.put_u32_le(4092, crc)
+    page_error(log, 0, changed.view_of(), number, 300, fence)
+}
+
+test "key index page rules" {
+    let log = index_log()
+    let built = build(log, 0, 64, spread(300, 0, 0))?
+    let pages = pages_of(log, built)?
+    let first = pages.view_of()[0..PAGE_SIZE]
+    let last = pages.view_of()[PAGE_SIZE..2 * PAGE_SIZE]
+    assert page_error(log, 0, last, 1, 300, 256) == .None
+    for count in [254u8, 0] {
+        assert tampered_page(log, first, 0, 4080, count, 1) == .Some(.Count)
+    }
+    assert tampered_page(log, last, 1, 4080, 44, 256) == .Some(.Count)
+    for at in [4084u64, 4091] {
+        assert tampered_page(log, first, 0, at, 1, 1) == .Some(.Reserved)
+    }
+    for at in [45u64 * 16, 45 * 16 + 3, 4079] {
+        assert tampered_page(log, last, 1, at, 1, 256) == .Some(.Reserved)
+    }
+    // The second entry's hash, 2, drops below the first's, or passes the third's.
+    assert tampered_page(log, first, 0, 16, 0, 1) == .Some(.Order)
+    assert tampered_page(log, first, 0, 16, 200, 1) == .Some(.Order)
+}
+
+test "decode checks the key frames' counts, padding and fences" {
+    let log = index_log()
+    let built = build(log, 0, 64, spread(300, 0, 0))?
+    let filter = built.bytes.view_range(0, built.filter_len)
+    let index = built.bytes.view_range(built.filter_len, built.bytes.len())
+    // Fences and blocks for 300 keys.
+    let size = filter_size(300)
+    let unpadded = ENVELOPE_LEN + BODY_HEADER_LEN + size
+    assert resized(log, filter, unpadded + PAGE_SIZE - 1) == .None
+    assert resized(log, filter, unpadded + PAGE_SIZE) == .Some(.Length)
+    assert resized(log, filter, unpadded - 1) == .Some(.Length)
+    assert tampered(log, filter, unpadded, 1) == .Some(.Reserved)
+    assert tampered(log, filter, 32 + 7, 1) == .Some(.Order)
+    assert resized(log, index, index.len() + 1) == .Some(.Length)
+    assert resized(log, index, index.len() - PAGE_SIZE) == .Some(.Length)
+    for frame_at in [0u64, built.filter_len] {
+        let frame = built.bytes.view_range(frame_at, if frame_at == 0 { built.filter_len } else { built.bytes.len() })
+        let over = std.bytes.Bytes.new()
+        over.push_bytes(frame)
+        over.put_u32_le(28, (KEYED_RECORD_LIMIT + 1).to_u32())
+        reseal(log, mut over)
+        assert decode_error(log, over.view_of()) == .Some(.Count)
+    }
+}
+
+/// Three blocks, so that a hash's block number matters: the bytes of block 1 are read straight
+/// from the frame, not through the filter's own queries.
+test "the filter frame holds the bits of the format's check value" {
+    let log = index_log()
+    let keys: Vec<KeyEntry> = [KeyEntry { hash: 0xa129ca6149be45e5, position: 64, record: 0 }]
+    for i in 0..32u64 {
+        keys.push(KeyEntry { hash: i, position: 64, record: (i + 1).to_u32() })
+        keys.push(KeyEntry { hash: 0xffffffff00000000 | i, position: 64, record: (i + 40).to_u32() })
+    }
+    let built = build(log, 0, 64, move keys)?
+    let want: [u8; 64] = [0; 64]
+    let bits: [u64; 11] = [27, 32, 93, 97, 144, 171, 364, 386, 393, 426, 434]
+    for bit in bits {
+        let one: u8 = 1
+        want[bit / 8] |= one << (bit % 8).to_u8()
+    }
+    // The envelope and body header, one fence, then block 0.
+    let block = 8 + 24 + 8 + 64
+    assert std.bytes.eq(built.bytes.view_range(block, block + 64), want)
+}
+
+/// The second page of a segment whose base offset is not 0: the CRC is compared with a plain
+/// CRC-32C over the bytes that format.md lists.
+test "a page's CRC covers the log id, the base offset, the page number and the page" {
+    let log = index_log()
+    let base: u64 = 0x0102030405060708
+    let built = build(log, base, 64, spread(300, 0, 0))?
+    let pages = pages_of(log, built)?
+    let page = pages.view_of()[PAGE_SIZE..2 * PAGE_SIZE]
+    let seeded = std.bytes.Bytes.new()
+    seeded.push_bytes(log.bytes)
+    seeded.push_u64_le(base)
+    seeded.push_u32_le(1)
+    seeded.push_bytes(page[0..4092])
+    assert std.hash.crc32c(seeded.view_of()) == std.bytes.load_u32_le(page, 4092)
+}

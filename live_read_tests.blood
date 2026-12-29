@@ -1,0 +1,182 @@
+/// Reads of a writable log: across rolled segments and the active one, while it appends and rolls,
+/// and after it stopped.
+namespace segment_log
+
+/// The options and limits that make a log of a few records many segments, windows and tables.
+priv const LIVE_OPTIONS: Options = Options { roll_bytes: 300, queue_capacity: 16, linger: std.time.Duration { ns: 0 } }
+
+/// Record `i` of the logs here. Streams, keys and payload sizes differ.
+priv fn live_record(i: u64) -> NewRecord {
+    let r = segment_log.testing.record("stream-${i % 3}", i / 3, "")
+    r.payload = Vec.filled((i * 7) % 40, (i % 251).to_u8())
+    if i % 4 == 1 { r.key = .Some(segment_log.testing.bytes("key-$i")) }
+    r
+}
+
+/// What a read must return for it.
+priv fn live_want(i: u64) -> Record {
+    let NewRecord { stream, expected: _, key, payload } = live_record(i)
+    Record { offset: i, stream: move stream, revision: i / 3, key: move key, payload: move payload }
+}
+
+/// Appends records `from` to `end`, in submits of 1, 2 and 3 records, each once the last is durable.
+priv fn live_append(log: SegmentLog, from: u64, end: u64) needs { std.sys.Clock } fails { AppendError, CommitError } {
+    let at = from
+    while at < end {
+        let records: Vec<NewRecord> = []
+        for i in at..std.num.min(end, at + 1 + at % 3) { records.push(live_record(i)) }
+        at += records.len()
+        let _ = log.append(Submit { records: move records })?.wait()?
+    }
+}
+
+/// Every offset, with several limits.
+priv fn live_check_reads(log: SegmentLog, count: u64) needs { std.sys.Fs } fails { ReadError } {
+    let all: Vec<Record> = []
+    for i in 0..count { all.push(live_want(i)) }
+    assert log.read(0, std.u64.MAX)? == all
+    let batch = ReadBatch.new()
+    for from in 0..count + 2 {
+        for max in [0u64, 1, 2, 9, std.u64.MAX] {
+            for max_bytes in [0u64, 1, 40, 200, std.u64.MAX] {
+                log.read_into(from, max, max_bytes, mut batch)?
+                assert batch.len() == reader_expected_count(all, from, max, max_bytes)
+                for i in 0..batch.len() { assert reader_same(batch.get(i), all[from + i]) }
+                let owned = log.read_within(from, max, max_bytes)?
+                assert owned.len() == batch.len()
+                for i in 0..owned.len() { assert owned[i] == all[from + i] }
+            }
+        }
+    }
+    log.read_into(std.u64.MAX, std.u64.MAX, std.u64.MAX, mut batch)?
+    assert batch.is_empty()
+    assert log.read_within(0, 5, 0)?.len() == std.num.min(count, 1)
+}
+
+@timeout(ms: 120_000)
+test "live reads keep the limits across rolled segments and the active one, and after a seal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The defaults; every frame a window and no table kept; and windows of some frames.
+        for limits in [segment_log.engine.ReadLimits {}, segment_log.engine.ReadLimits { window: 32, table_budget: 0 }, segment_log.engine.ReadLimits { window: 100, table_budget: 200 }] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let core = segment_log.engine.prepare(root.join("log")?, LIVE_OPTIONS, segment_log.engine.Limits { read: limits }, false)?
+            drive(move core) { log =>
+                live_check_reads(log, 0)?
+                live_append(log, 0, 1)?
+                live_check_reads(log, 1)?
+                live_append(log, 1, 40)?
+                // Four segments at least, and more than a log keeps open.
+                assert std.sys.Fs.list(root.join("log")?)?.len() > 10
+                live_check_reads(log, 40)?
+                // A batch that was read before the log went on does not change what comes after it.
+                live_append(log, 40, 60)?
+                live_check_reads(log, 60)?
+                log.seal()?
+                live_check_reads(log, 60)?
+            }
+        }
+    }
+}
+
+/// Reads on from offset 0 in batches of `max`, until `count` records were seen, and compares each.
+/// Whatever is under a watermark that was seen must be there.
+priv fn live_follow(log: SegmentLog, count: u64, max: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ReadError } {
+    let batch = ReadBatch.new()
+    let at: u64 = 0
+    while at < count {
+        let mark = log.watermark()
+        log.read_into(at, max, 200, mut batch)?
+        if mark > at && batch.is_empty() { return false }
+        for i in 0..batch.len() { if !reader_same(batch.get(i), live_want(at + i)) { return false } }
+        at += batch.len()
+        // Now and then from the start again, through every segment.
+        if at % 5 == 0 {
+            let seen = log.watermark()
+            let from_start = log.read(0, std.u64.MAX)?
+            if from_start.len() < seen { return false }
+            for i in 0..from_start.len() { if from_start[i] != live_want(i) { return false } }
+        }
+        if batch.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: 100_000 }) }
+    }
+    true
+}
+
+@timeout(ms: 120_000)
+test "readers see only whole acknowledged records while the log appends and rolls" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let core = segment_log.engine.prepare("/log", LIVE_OPTIONS, segment_log.engine.Limits { read: segment_log.engine.ReadLimits { window: 100, table_budget: 200 } }, false)?
+        drive(move core) { log =>
+            scope {
+                let small = fork { live_follow(log, 24, 1) ?? false }
+                let large = fork { live_follow(log, 24, 7) ?? false }
+                let wrote: Option<()> = try live_append(log, 0, 24)
+                let a = std.tasks.Task.join_ok(move small)
+                let b = std.tasks.Task.join_ok(move large)
+                assert wrote is .Some(_) && a && b
+            }
+        }
+        let found = segment_log.testing.survey("/log")?
+        assert found.wrong is .None && found.segments.len() > 3 && found.payloads.len() == 24
+    }
+}
+
+@timeout(ms: 120_000)
+test "readers and the writer's threads share a real log" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let owner = SegmentLog.open(root.join("log")?, Options { roll_bytes: 2000, linger: std.time.Duration { ns: 0 } })?
+        defer owner.close()
+        let log: view SegmentLog = owner.log
+        let good = std.sync.Atomic.new(0u64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for max in 1..4u64 {
+                tasks.push_linear(fork { if live_follow(log, 300, max * max) ?? false { let _ = good.fetch_add(1, .AcqRel) } })
+            }
+            let wrote: Option<()> = try live_append(log, 0, 300)
+            if wrote is .Some(_) { let _ = good.fetch_add(1, .AcqRel) }
+            std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+        }
+        assert good.load(.Acquire) == 4
+    }
+}
+
+/// Reads 5 records from every offset.
+priv fn live_sweep(log: SegmentLog, mut batch: ReadBatch) -> u64 needs { std.sys.Fs } fails { ReadError } {
+    let bytes: u64 = 0
+    for from in 0..log.watermark() {
+        log.read_into(from, 5, std.u64.MAX, mut batch)?
+        for i in 0..batch.len() { bytes += batch.get(i).payload.len() }
+    }
+    bytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn live_sweep_without_allocating(log: SegmentLog, mut batch: ReadBatch) -> u64 needs { std.sys.Fs } fails { ReadError } {
+    live_sweep(log, mut batch)?
+}
+
+@timeout(ms: 60_000)
+test "a warm live read allocates nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A read of the files each time, or none.
+        for window in [100u64, 65_536] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            // Fewer segments than a log keeps open.
+            let core = segment_log.engine.prepare(root.join("log")?, Options { roll_bytes: 1500, linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits { read: segment_log.engine.ReadLimits { window } }, false)?
+            drive(move core) { log =>
+                live_append(log, 0, 60)?
+                log.seal()?
+                let batch = ReadBatch.new()
+                let warm = live_sweep(log, mut batch)?
+                let before = std.perf.heap_allocs()
+                let again = live_sweep_without_allocating(log, mut batch)?
+                let after = std.perf.heap_allocs()
+                assert warm == again && warm > 0 && after == before
+            }
+        }
+    }
+}

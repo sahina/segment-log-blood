@@ -1,0 +1,193 @@
+/// Seals that race, linger or repeat, and close frames that stand in the middle of a segment (rust:
+/// acceptance/seal/sealing.rs, close_frame.rs).
+namespace segment_log
+
+/// The sizes of the codec's frames, in file order, as the start of each.
+priv fn frame_starts(file: [u8]) -> Vec<u64> {
+    let at = segment_log.codec.HEADER_LEN
+    let starts: Vec<u64> = []
+    while at < file.len() {
+        let .Ok(len) = try segment_log.codec.frame_len(file[at..]) else { break }
+        starts.push(at)
+        at += len
+    }
+    starts
+}
+
+// SEAL-RUN
+test "a seal writes its run once and flushes it once, after the last group" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log =>
+                assert appended(send(log, [plain("b", "1"), plain("a", "2")])?, [position(0, 0), position(1, 0)])
+                assert appended(send(log, [after(0, plain("b", "3"))])?, [position(2, 1)])
+                segment_log.testing.forget(gate)
+                log.seal()?
+                assert segment_log.testing.calls_of(gate, "write", ".seg") == 3 && segment_log.testing.calls_of(gate, "sync", ".seg") == 1
+            }?
+        }
+        // `scan` takes a run only if it has no key filter and its footer names the last record of
+        // each stream.
+        let found = segment_log.testing.scan(std.sys.Fs.read(segment_log.testing.SEGMENT)?)
+        assert found.sealed && !found.rolled && found.groups.len() == 2 && found.closes == 0
+    }
+}
+
+// SEAL-LINGER
+test "a seal does not wait for the linger" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let linger = std.time.Duration { ns: 60_000_000_000 }
+        SegmentLog.scoped("/log", Options { linger }) { log =>
+            let began = std.sys.Clock.now()
+            let inbox = Completions.new()
+            defer inbox.close()
+            queue_all(log, inbox, 0, [[plain("a", "1")]])?
+            std.sys.Clock.sleep(std.time.millis(1))
+            assert polled(inbox).len() == 0
+            log.seal()?
+            assert polled(inbox) == ["0: at 0"]
+            assert std.sys.Clock.now() - began < 1_000_000_000
+        }?
+    }
+}
+
+priv fn seal_word(log: SegmentLog) -> str {
+    try { log.seal()?; "sealed" } catch { SealError.Poisoned => "poisoned", SealError.Closed => "closed" }
+}
+
+// SEAL-CONCURRENT
+test "two seals at once both succeed and write one run" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log =>
+                assert appended(send(log, [plain("a", "1")])?, [position(0, 0)])
+                segment_log.testing.forget(gate)
+                scope {
+                    let one = fork { seal_word(log) }
+                    let two = fork { seal_word(log) }
+                    assert std.tasks.Task.join_ok(move one) == "sealed"
+                    assert std.tasks.Task.join_ok(move two) == "sealed"
+                }
+                // One run: its footer, seal frame and locator.
+                assert segment_log.testing.calls_of(gate, "write", ".seg") == 3 && segment_log.testing.calls_of(gate, "sync", ".seg") == 1
+            }?
+        }
+        assert segment_log.testing.scan(std.sys.Fs.read(segment_log.testing.SEGMENT)?).sealed
+    }
+}
+
+// SEAL-RACE.fail
+test "appends that race a seal whose flush fails all get an answer or a refusal, and acks stay" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            SegmentLog.scoped("/log", NOW) { log =>
+                assert appended(send(log, [plain("a", "acked")])?, [position(0, 0)])
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let inbox = Completions.new()
+                defer inbox.close()
+                queue_all(log, inbox, 0, [[plain("held", "h")]])?
+                assert segment_log.testing.await_held(gate)
+                let answered = std.sync.Atomic.new(0u64)
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for i in 0..8u64 {
+                        tasks.push_linear(fork {
+                            std.sys.Clock.sleep(std.time.Duration { ns: (i.to_i64() % 3) * 1_000_000 })
+                            let word = try {
+                                let p = log.append(Submit { records: [plain("$i", "x")] })?
+                                answer_word(try p.wait())
+                            } catch {
+                                AppendError.Sealed => "sealed",
+                                AppendError.Poisoned => "poisoned",
+                                _ => "other",
+                            }
+                            assert word == "indeterminate" || word == "poisoned" || word == "sealed"
+                            let _ = answered.fetch_add(1, .AcqRel)
+                        })
+                    }
+                    let seal = fork { seal_word(log) }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    segment_log.testing.release_failed(gate)
+                    assert std.tasks.Task.join_ok(move seal) == "poisoned"
+                    std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+                }
+                assert answered.load(.Acquire) == 8 && drained(inbox)? == ["0: indeterminate"]
+                assert log.watermark() == 1
+            }?
+        }
+        SegmentLog.scoped("/log", NOW) { log =>
+            let back = log.read(0, 100)?
+            assert back[0].payload == b"acked"
+            for r in back { assert r.payload != b"x" }
+        }?
+    }
+}
+
+// OPEN-OLD-CLOSE-FRAME, FORMAT-MIXED.kind7
+test "a close frame before damaged groups proves nothing about them, and a version 3 segment has none" {
+    provide { segment_log.testing.Machine } {
+        // An earlier session's close frame, then a damaged group at the end: a torn tail.
+        let d = segment_log.testing.draft(0, 1)
+        d.group(1, 1, false)
+        d.close(1)
+        let at = d.file.len()
+        d.group(2, 1, false)
+        d.flip(at + 30)
+        segment_log.testing.install("/old", [d.whole()])?
+        SegmentLog.scoped("/old", NOW) { log => assert log.watermark() == 1 }?
+
+        for later in [false, true] {
+            let v3 = segment_log.testing.draft_of(segment_log.testing.DRAFT_LOG, 3, 0, 1)
+            v3.group(1, 1, false)
+            let close = v3.file.len()
+            v3.close(1)
+            if later { v3.group(1, 1, false) }
+            segment_log.testing.install("/v3", [v3.whole()])?
+            let got = try { SegmentLog.scoped("/v3", NOW) { log => log.watermark() }? }
+            if later {
+                assert got is .Err(.Corrupt { segment: 0, position }) && position == close
+            } else {
+                assert got is .Ok(1)
+            }
+        }
+    }
+}
+
+// DROP-CLOSE-FRAME.read, DROP-CLOSE-FRAME.readdamage
+test "reads step over a close frame after a long group, and a damaged one fails that read only" {
+    provide { segment_log.testing.Machine } {
+        let first = segment_log.testing.draft(0, 1)
+        let long: Vec<u8> = Vec.filled(70_000, 'x')
+        first.group_of(1, 0, [move long], false)
+        let close = first.file.len()
+        first.close(1)
+        first.group(1, 1, false)
+        first.close(1)
+        let _ = first.roll(1)
+        let second = segment_log.testing.draft(2, 1)
+        second.group(1, 2, false)
+        let _ = second.seal(1)
+        segment_log.testing.install("/log", [first.whole(), second.whole()])?
+        let reader = LogReader.open("/log")?
+        let read = try reader.read(0, 10)
+        reader.close()
+        let all = read?
+        assert all.len() == 4 && all[0].payload.len() == 70_000 && all[1].payload == b"p1" && all[3].payload == b"p3"
+
+        first.flip(close + 8)
+        segment_log.testing.install("/log", [first.whole(), second.whole()])?
+        let damaged = LogReader.open("/log")?
+        let got = try damaged.read(0, 10)
+        assert got is .Err(.Corrupt { segment: 0, position }) && position == close
+        let after_it = try damaged.read(2, 10)
+        damaged.close()
+        let other = after_it?
+        assert other.len() == 2 && other[0].payload == b"p2"
+    }
+}

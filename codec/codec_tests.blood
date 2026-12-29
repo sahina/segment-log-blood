@@ -1,0 +1,451 @@
+// The check values of format.md, and what the decoders and encoders refuse.
+namespace segment_log.codec
+
+priv fn test_log() -> LogId {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        bytes[i] = i.to_u8()
+    }
+    LogId.new(bytes)
+}
+
+priv fn repeated(byte: u8, len: u64) -> Vec<u8> {
+    Vec.filled(len, byte)
+}
+
+priv fn copy_of(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+/// Makes `body_len` and the CRC right again after a change, so that a case reaches its own check.
+priv fn reseal(log: LogId, mut frame: std.bytes.Bytes) {
+    frame.put_u32_le(0, (frame.len() - ENVELOPE_LEN).to_u32())
+    let crc = log.frame_crc(frame.view_of())
+    frame.put_u32_le(4, crc)
+}
+
+priv fn decode_error(log: LogId, bytes: [u8]) -> Option<Error> {
+    try {
+        let _ = decode(log, bytes)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn header_error(bytes: [u8]) -> Option<Error> {
+    try {
+        let _ = decode_header(bytes)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+/// The error of `frame` with byte `at` set to `value` and the envelope made right again.
+priv fn tampered(log: LogId, frame: [u8], at: u64, value: u8) -> Option<Error> {
+    let changed = copy_of(frame)
+    changed.set(at, value)
+    reseal(log, mut changed)
+    decode_error(log, changed.view_of())
+}
+
+/// The error of `frame` cut or zero-extended to `len` bytes, with the envelope made right again.
+priv fn resized(log: LogId, frame: [u8], len: u64) -> Option<Error> {
+    let changed = copy_of(frame)
+    changed.resize(len, 0)
+    reseal(log, mut changed)
+    decode_error(log, changed.view_of())
+}
+
+priv fn entry_of(stream: [u8], key: Option<[u8]>, payload: [u8]) -> Entry from { stream, key, payload } {
+    Entry { stream, key, payload, revision: 7 }
+}
+
+priv fn group_error(log: LogId, base_offset: u64, entries: [Entry]) -> Option<Error> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("kept")
+    try {
+        encode_group(log, 1, base_offset, 5, entries, mut out)?
+        .None
+    } catch {
+        e => {
+            // A refused encode appends nothing.
+            assert out.len() == 4
+            .Some(e)
+        }
+    }
+}
+
+priv fn sample_group(log: LogId, mut out: std.bytes.Bytes) fails { Error } {
+    let stream: Vec<u8> = b"orders"
+    let key: Vec<u8> = b"order-1"
+    let payload: Vec<u8> = b"payload"
+    let other: Vec<u8> = b"audit"
+    let entries: Vec<Entry> = []
+    entries.push(entry_of(stream, .Some(key), payload))
+    entries.push(entry_of(other, .None, payload))
+    encode_group(log, 2, 10, 99, entries, mut out)?
+}
+
+test "CRC-32C check value" {
+    assert std.hash.crc32c(b"123456789") == 0xe3069283
+    assert std.hash.crc32c_from(std.hash.crc32c(b"1234"), b"56789") == 0xe3069283
+}
+
+test "SipHash-2-4 check values" {
+    let log = test_log()
+    let empty: Vec<u8> = []
+    let key: Vec<u8> = []
+    for i in 0..15u64 {
+        key.push(i.to_u8())
+    }
+    assert log.key_hash(empty) == 0x726fdb47dd0e0e31
+    assert log.key_hash(key) == 0xa129ca6149be45e5
+}
+
+test "seal and close frames match their check values" {
+    let log = test_log()
+    let out = std.bytes.Bytes.new()
+    encode_seal(log, 1, 0, mut out)
+    encode_close(log, 1, 0, mut out)
+    let want: Vec<u8> = [24, 0, 0, 0, 0x3f, 0x78, 0x78, 0xfd, 3, 0, 0, 0, 1]
+    want.resize_u8(32, 0)
+    want.push_bytes(b"\x18\x00\x00\x00\xe5\x9f\x9f\x1f\x07\x00\x00\x00\x01")
+    want.resize_u8(64, 0)
+    assert std.bytes.eq(out.view_of(), want)
+    let second = decode(log, out.view_range(32, 64))?
+    assert second.body is .Close && second.epoch == 1 && second.base_offset == 0
+}
+
+test "filter probe check value" {
+    let p = probes(0xa129ca6149be45e5, 3)
+    let want: [u64; 11] = [27, 32, 93, 97, 144, 171, 364, 386, 393, 426, 434]
+    assert p.block == 1
+    // Each set bit once, in any order.
+    for bit in want {
+        let found = false
+        for have in p.bits {
+            if have == bit { found = true }
+        }
+        assert found
+    }
+}
+
+test "a flipped bit fails the frame" {
+    let log = test_log()
+    let out = std.bytes.Bytes.new()
+    sample_group(log, mut out)?
+    assert decode_error(log, out.view_of()) == .None
+    for at in 0..out.len() {
+        for bit in 0..8u64 {
+            let changed = copy_of(out.view_of())
+            let one: u8 = 1
+            changed.set(at, changed.byte(at) ^ (one << bit.to_u8()))
+            let error = decode_error(log, changed.view_of())
+            // A flip in `body_len` moves the frame's end; anywhere else it is the CRC that fails.
+            if at >= 4 {
+                assert error == .Some(.Crc)
+            } else {
+                assert error == .Some(.Crc) || error == .Some(.Length) || error == .Some(.Incomplete)
+            }
+        }
+    }
+}
+
+test "a frame of another log fails the CRC" {
+    let log = test_log()
+    let out = std.bytes.Bytes.new()
+    sample_group(log, mut out)?
+    let other = LogId.new([9; 16])
+    assert decode_error(other, out.view_of()) == .Some(.Crc)
+}
+
+test "a truncated frame is incomplete, not corrupt" {
+    let log = test_log()
+    let out = std.bytes.Bytes.new()
+    sample_group(log, mut out)?
+    for len in 0..out.len() {
+        assert decode_error(log, out.view_range(0, len)) == .Some(.Incomplete)
+    }
+    assert frame_len(out.view_of())? == out.len()
+    out.push_byte(0)
+    assert decode_error(log, out.view_of()) == .Some(.Length)
+    let zeros = repeated(0, 64)
+    assert decode_error(log, zeros) == .Some(.Length)
+}
+
+test "body_len outside its range is refused" {
+    let log = test_log()
+    for body_len in [0u64, 23, FRAME_BODY_LIMIT + 1, 0xffffffff] {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(body_len.to_u32())
+        out.resize(40, 0)
+        assert decode_error(log, out.view_of()) == .Some(.Length)
+    }
+}
+
+test "header: round trip, versions and damage" {
+    let log = test_log()
+    let header = Header { version: 3, log_id: log.bytes, base_offset: 42, epoch: 9 }
+    let out = std.bytes.Bytes.new()
+    encode_header(header, mut out)
+    assert out.len() == HEADER_LEN
+    let back = decode_header(out.view_of())?
+    assert back.version == 3 && back.base_offset == 42 && back.epoch == 9
+    assert std.bytes.eq(back.log_id, log.bytes)
+    for len in 0..HEADER_LEN {
+        assert header_error(out.view_range(0, len)) == .Some(.Incomplete)
+    }
+    let versions: [u16; 4] = [0, 2, 5, 65535]
+    for version in versions {
+        let other = std.bytes.Bytes.new()
+        encode_header(Header { version, ..header }, mut other)
+        assert header_error(other.view_of()) == .Some(.Version(version))
+    }
+    let cases: [(u64, Error); 7] = [(0, .Kind), (6, .Kind), (40, .Reserved), (59, .Reserved), (4, .Crc), (30, .Crc), (60, .Crc)]
+    for case in cases {
+        let changed = copy_of(out.view_of())
+        changed.set(case.0, changed.byte(case.0) ^ 1)
+        assert header_error(changed.view_of()) == .Some(case.1)
+    }
+}
+
+test "encode enforces the stream and key limits" {
+    let log = test_log()
+    let empty: Vec<u8> = []
+    let s = repeated(1, STREAM_LEN_MAX)
+    let long_stream = repeated(1, STREAM_LEN_MAX + 1)
+    let k = repeated(2, KEY_LEN_MAX)
+    let long_key = repeated(2, KEY_LEN_MAX + 1)
+    let none: Vec<Entry> = []
+    assert group_error(log, 0, none) == .Some(.Count)
+    let cases: Vec<Entry> = [entry_of(s, .Some(k), empty)]
+    assert group_error(log, 0, cases) == .None
+    assert group_error(log, std.u64.MAX, cases) == .Some(.Offset)
+    assert group_error(log, 0, [entry_of(empty, .None, empty)]) == .Some(.Stream)
+    assert group_error(log, 0, [entry_of(long_stream, .None, empty)]) == .Some(.Stream)
+    assert group_error(log, 0, [entry_of(s, .Some(empty), empty)]) == .Some(.Key)
+    assert group_error(log, 0, [entry_of(s, .Some(long_key), empty)]) == .Some(.Key)
+}
+
+test "the group body limit, encoded and decoded" {
+    let log = test_log()
+    let stream = repeated(1, 1)
+    let most = repeated(3, GROUP_BODY_LIMIT - GROUP_HEADER_LEN - ENTRY_HEADER_LEN - 1)
+    let more = repeated(3, most.len() + 1)
+    assert group_error(log, 0, [entry_of(stream, .None, more)]) == .Some(.Length)
+    let out = std.bytes.Bytes.new()
+    let entries: Vec<Entry> = [entry_of(stream, .None, most)]
+    encode_group(log, 1, 0, 0, entries, mut out)?
+    assert out.len() == ENVELOPE_LEN + GROUP_BODY_LIMIT
+    assert decode_error(log, out.view_of()) == .None
+    out.push_byte(0)
+    reseal(log, mut out)
+    assert decode_error(log, out.view_of()) == .Some(.Length)
+}
+
+test "decode enforces the group's limits and layout" {
+    let log = test_log()
+    let out = std.bytes.Bytes.new()
+    sample_group(log, mut out)?
+    let frame = out.view_of()
+    let first = ENVELOPE_LEN + GROUP_HEADER_LEN
+    assert tampered(log, frame, 8, 0) == .Some(.Kind)
+    assert tampered(log, frame, 8, 8) == .Some(.Kind)
+    for at in [9u64, 10, 11] {
+        assert tampered(log, frame, at, 1) == .Some(.Reserved)
+    }
+    assert tampered(log, frame, 28, 0) == .Some(.Count)
+    assert tampered(log, frame, 31, 1) == .Some(.Count)
+    // One record more than the body holds, and one fewer.
+    assert tampered(log, frame, 28, 3) == .Some(.Length)
+    assert tampered(log, frame, 28, 1) == .Some(.Length)
+    // stream_len 0, and 0x0401 = 1025.
+    assert tampered(log, frame, first, 0) == .Some(.Stream)
+    assert tampered(log, frame, first + 1, 4) == .Some(.Stream)
+    // key_len 0x0107 = 263.
+    assert tampered(log, frame, first + 3, 1) == .Some(.Key)
+    assert tampered(log, frame, first + 7, 1) == .Some(.Length)
+    assert resized(log, frame, frame.len() - 1) == .Some(.Length)
+    assert resized(log, frame, ENVELOPE_LEN + GROUP_HEADER_LEN - 1) == .Some(.Length)
+    let wrapped = copy_of(frame)
+    wrapped.put_u64_le(20, std.u64.MAX - 1)
+    reseal(log, mut wrapped)
+    assert decode_error(log, wrapped.view_of()) == .Some(.Offset)
+}
+
+test "decode enforces the footer's and the fixed frames' rules" {
+    let log = test_log()
+    let s: Vec<u8> = b"s"
+    let t: Vec<u8> = b"t"
+    let tails: Vec<StreamTail> = [
+        StreamTail { stream: s, last_revision: std.u64.MAX, last_offset: 5, last_position: 64 },
+        StreamTail { stream: t, last_revision: 0, last_offset: 6, last_position: 64 },
+    ]
+    let footer = std.bytes.Bytes.new()
+    encode_footer(log, 1, 7, .None, tails, mut footer)?
+    let frame = footer.view_of()
+    let decoded = decode(log, frame)?
+    let .Footer(f) = decoded.body else { assert false; return }
+    assert f.key_filter_position == .None && f.count == 2
+    assert tampered(log, frame, 28, 3) == .Some(.Count)
+    assert tampered(log, frame, 28, 1) == .Some(.Length)
+    assert tampered(log, frame, 40, 0) == .Some(.Stream)
+    assert tampered(log, frame, 41, 4) == .Some(.Stream)
+    assert tampered(log, frame, 42, 1) == .Some(.Reserved)
+    assert tampered(log, frame, 43, 1) == .Some(.Reserved)
+    assert resized(log, frame, frame.len() + 1) == .Some(.Length)
+    assert resized(log, frame, frame.len() - 1) == .Some(.Count)
+    assert resized(log, frame, 39) == .Some(.Length)
+
+    let seal = std.bytes.Bytes.new()
+    encode_seal(log, 1, 7, mut seal)
+    assert tampered(log, seal.view_of(), 28, 1) == .Some(.Count)
+    assert resized(log, seal.view_of(), 33) == .Some(.Length)
+    let locator = std.bytes.Bytes.new()
+    encode_locator(log, 1, 7, 0x1122334455667788, mut locator)
+    assert locator.len() == LOCATOR_LEN
+    let back = decode(log, locator.view_of())?
+    assert back.body is .Locator(0x1122334455667788)
+    assert tampered(log, locator.view_of(), 28, 1) == .Some(.Count)
+    assert resized(log, locator.view_of(), 41) == .Some(.Length)
+    assert resized(log, locator.view_of(), 32) == .Some(.Length)
+}
+
+test "the footer's stream and body limits" {
+    let log = test_log()
+    let stream = repeated(1, STREAM_LEN_MAX)
+    let long = repeated(1, STREAM_LEN_MAX + 1)
+    let fits = (FRAME_BODY_LIMIT - FOOTER_HEADER_LEN) / (FOOTER_ENTRY_LEN + STREAM_LEN_MAX)
+    let tails: Vec<StreamTail> = []
+    for _ in 0..fits {
+        tails.push(StreamTail { stream, last_revision: 0, last_offset: 0, last_position: 64 })
+    }
+    let out = std.bytes.Bytes.new()
+    encode_footer(log, 1, 1, .Some(64), tails, mut out)?
+    assert decode_error(log, out.view_of()) == .None
+    tails.push(StreamTail { stream, last_revision: 0, last_offset: 0, last_position: 64 })
+    let over = try { encode_footer(log, 1, 1, .None, tails, mut out)?; false } catch { e => e == .Length }
+    assert over
+    let bad: Vec<StreamTail> = [StreamTail { stream: long, last_revision: 0, last_offset: 0, last_position: 64 }]
+    let refused = try { encode_footer(log, 1, 1, .None, bad, mut out)?; false } catch { e => e == .Stream }
+    assert refused
+}
+
+test "proof candidates" {
+    let log = test_log()
+    let group = std.bytes.Bytes.new()
+    sample_group(log, mut group)?
+    assert proof_candidate(group.view_of(), 10) && !proof_candidate(group.view_of(), 11)
+    let close = std.bytes.Bytes.new()
+    encode_close(log, 1, 10, mut close)
+    assert proof_candidate(close.view_of(), 9) && !proof_candidate(close.view_of(), 10)
+    let seal = std.bytes.Bytes.new()
+    encode_seal(log, 1, 10, mut seal)
+    assert !proof_candidate(seal.view_of(), 0)
+    assert !proof_candidate(close.view_range(0, 31), 0)
+    // It reads no CRC, but it does read the reserved bytes, the group's limits and its first record.
+    close.set(9, 1)
+    assert !proof_candidate(close.view_of(), 0)
+    group.set(4, group.byte(4) ^ 1)
+    assert proof_candidate(group.view_of(), 10)
+    // Only `decode` walks all the records, after the CRC.
+    assert proof_candidate(group.view_range(0, group.len() - 1), 10)
+    let count = std.bytes.load_u32_le(group.view_of(), 28)
+    for bad in [0u32, 1, 1000] {
+        group.put_u32_le(28, bad)
+        assert !proof_candidate(group.view_of(), 10)
+    }
+    // As many records as fit behind the first one.
+    let first = checked_size(group.view_of(), record_position(0))?
+    let most = 1 + (group.len() - record_position(0) - first) / (ENTRY_HEADER_LEN + 1)
+    group.put_u32_le(28, most.to_u32())
+    assert proof_candidate(group.view_of(), 10)
+    group.put_u32_le(28, most.to_u32() + 1)
+    assert !proof_candidate(group.view_of(), 10)
+    group.put_u32_le(28, count)
+    let stream_len = group.byte(record_position(0))
+    group.set(record_position(0), 0)
+    assert !proof_candidate(group.view_of(), 10)
+    group.set(record_position(0), stream_len)
+    group.set(record_position(0) + 7, 1)
+    assert !proof_candidate(group.view_of(), 10)
+}
+
+test "the search for a candidate finds the first of every kind of place" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        // Mostly the bytes that decide.
+        let bytes: Vec<u8> = []
+        for _ in 0..12 + rng.below(90) { bytes.push(match rng.below(12) { 0 => 1, 1 => 7, 2 => 2, 3 => rng.below(256).to_u8(), _ => 0 }) }
+        let until = rng.below(bytes.len() - 10)
+        let from = rng.below(until + 2)
+        let want = until
+        for i in 0..until {
+            let at = until - 1 - i
+            let could = (bytes[at + 8] == KIND_GROUP || bytes[at + 8] == KIND_CLOSE) && bytes[at + 9] == 0 && bytes[at + 10] == 0 && bytes[at + 11] == 0
+            if at >= from && could { want = at }
+        }
+        assert next_candidate(bytes, from, until) == want
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn walk_without_allocating(log: LogId, data: [u8]) -> u64 fails { Error } {
+    let header = decode_header(data[0..HEADER_LEN])?
+    let position = HEADER_LEN
+    let seen = header.base_offset
+    while position < data.len() {
+        let total = frame_len(data[position..])?
+        let frame = decode(log, data[position..position + total])?
+        match frame.body {
+            .Group(g) => {
+                let at: u64 = 0
+                while at < g.records.len() {
+                    let e = next_entry(g.records, mut at)
+                    seen += e.payload.len()
+                }
+            }
+            .Footer(f) => {
+                let at: u64 = 0
+                while at < f.streams.len() {
+                    let tail = next_tail(f.streams, mut at)
+                    seen += tail.last_offset
+                }
+            }
+            _ => {}
+        }
+        position += total
+    }
+    seen
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_without_allocating(log: LogId, entries: [Entry], tails: [StreamTail], mut keys: [KeyEntry], mut out: std.bytes.Bytes) fails { Error } {
+    let header = Header { version: FORMAT_VERSION, log_id: log.bytes, base_offset: 0, epoch: 1 }
+    encode_header(header, mut out)
+    encode_group(log, 1, 0, 0, entries, mut out)?
+    encode_close(log, 1, 1, mut out)
+    let _ = encode_key_frames(log, 0, 1, 1, out.len(), mut keys, mut out)?
+    encode_footer(log, 1, 1, .Some(64), tails, mut out)?
+    encode_seal(log, 1, 1, mut out)
+    encode_locator(log, 1, 1, 64, mut out)
+}
+
+test "decoding and encoding allocate nothing per record" {
+    let log = test_log()
+    let owned: Vec<u8> = b"orders"
+    let stream = owned.view_of()
+    let entries: Vec<Entry> = []
+    for _ in 0..100 {
+        entries.push(Entry { stream, key: .Some(stream), payload: stream, revision: 0 })
+    }
+    let tails: Vec<StreamTail> = [StreamTail { stream, last_revision: 0, last_offset: 0, last_position: 64 }]
+    let keys: Vec<KeyEntry> = [KeyEntry { hash: 2, position: 64, record: 1 }, KeyEntry { hash: 1, position: 64, record: 0 }]
+    let out = std.bytes.Bytes.with_capacity(32768)
+    encode_without_allocating(log, entries, tails, mut keys.items.slice_mut(0, 2), mut out)?
+    assert walk_without_allocating(log, out.view_of())? == 600
+}

@@ -1,0 +1,465 @@
+// The frame envelope `body_len | crc | body`, the body header and the frame kinds.
+namespace segment_log.codec
+
+pub const KIND_GROUP: u8 = 1
+pub const KIND_FOOTER: u8 = 2
+pub const KIND_SEAL: u8 = 3
+pub const KIND_LOCATOR: u8 = 4
+pub const KIND_KEY_FILTER: u8 = 5
+pub const KIND_KEY_INDEX: u8 = 6
+pub const KIND_CLOSE: u8 = 7
+
+/// One record of a group. The slices borrow the frame it was read from, or the caller's data.
+@derive(Copy)
+pub struct Entry {
+    pub stream: [u8]
+    /// `.None` is a record with no key. An empty key is refused.
+    pub key: Option<[u8]>
+    pub payload: [u8]
+    pub revision: u64
+}
+
+/// The bytes the record takes in a group body.
+pub fn Entry.size(e: Entry) -> u64 {
+    ENTRY_HEADER_LEN + e.stream.len() + key_len(e) + e.payload.len()
+}
+
+priv fn key_len(e: Entry) -> u64 {
+    if e.key is .Some(k) { k.len() } else { 0 }
+}
+
+/// A decoded group frame. `records` is its record entries, which `decode` has checked.
+@derive(Copy)
+pub struct Group {
+    pub epoch: u64
+    pub base_offset: u64
+    /// Wall-clock milliseconds since the Unix epoch.
+    pub append_time: u64
+    pub count: u64
+    pub records: [u8]
+}
+
+/// Reads the record at cursor `at` of a decoded group's `records` and moves `at` to the next one.
+/// Start with `at` 0 and read `count` records, or until `at` is `records.len()`. Its position in the frame, for `entry_at`,
+/// is `record_position` of the cursor before the call.
+pub fn next_entry(records: [u8], mut at: u64) -> Entry from { records } requires at < records.len() {
+    let entry = checked_entry(records, at)
+    at += entry.size()
+    entry
+}
+
+/// Where the record at cursor `at` starts, counted from the first byte of the frame.
+pub fn record_position(at: u64) -> u64 {
+    ENVELOPE_LEN + GROUP_HEADER_LEN + at
+}
+
+/// The record at byte `position` of a group frame that `decode` accepted.
+pub fn entry_at(frame: [u8], position: u64) -> Entry from { frame } {
+    checked_entry(frame, position)
+}
+
+/// The record at `at`, whose lengths an earlier `decode` proved.
+priv fn checked_entry(bytes: [u8], at: u64) -> Entry from { bytes } {
+    let stream_len = std.bytes.load_u16_le(bytes, at).to_u64()
+    let klen = std.bytes.load_u16_le(bytes, at + 2).to_u64()
+    let payload_len = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    let stream_at = at + ENTRY_HEADER_LEN
+    let key_at = stream_at + stream_len
+    let payload_at = key_at + klen
+    Entry {
+        stream: bytes[stream_at..key_at],
+        key: if klen == 0 { .None } else { .Some(bytes[key_at..payload_at]) },
+        payload: bytes[payload_at..payload_at + payload_len],
+        revision: std.bytes.load_u64_le(bytes, at + 8),
+    }
+}
+
+/// A stream's last record in a segment, as the footer names it.
+@derive(Copy)
+pub struct StreamTail {
+    pub stream: [u8]
+    pub last_revision: u64
+    pub last_offset: u64
+    /// The file position of the frame that holds that record.
+    pub last_position: u64
+}
+
+@derive(Copy)
+pub struct Footer {
+    /// `.None` in the final segment of a sealed log, which has no key frames.
+    pub key_filter_position: Option<u64>
+    pub count: u64
+    /// The footer entries, which `decode` has checked.
+    pub streams: [u8]
+}
+
+/// Reads the entry at cursor `at` of a decoded footer's `streams` and moves `at` to the next one. Start with `at` 0 and
+/// read `count` entries, or until
+/// `at` is `streams.len()`.
+pub fn next_tail(streams: [u8], mut at: u64) -> StreamTail from { streams } requires at < streams.len() {
+    let start = at
+    let end = start + FOOTER_ENTRY_LEN + std.bytes.load_u16_le(streams, start).to_u64()
+    at = end
+    StreamTail {
+        stream: streams[start + FOOTER_ENTRY_LEN..end],
+        last_revision: std.bytes.load_u64_le(streams, start + 4),
+        last_offset: std.bytes.load_u64_le(streams, start + 12),
+        last_position: std.bytes.load_u64_le(streams, start + 20),
+    }
+}
+
+@derive(Copy)
+pub enum Body {
+    Group(Group)
+    Footer(Footer)
+    Seal
+    Locator { footer_position: u64 }
+    /// `filter` is the fences then the blocks, without the padding; `KeyFilter.load` owns it.
+    KeyFilter { count: u64, filter: [u8], padding: u64 }
+    /// `pages` is `page_count(count)` pages, each still to be checked by `decode_page`.
+    KeyIndex { count: u64, pages: [u8] }
+    /// Written by a clean drop after every group before it was synced. Version 4 on.
+    Close
+}
+
+@derive(Copy)
+pub struct Frame {
+    pub epoch: u64
+    pub base_offset: u64
+    pub body: Body
+}
+
+/// The size of the whole frame that starts at `bytes`, from its `body_len` alone. Fails
+/// `Incomplete` when `body_len` itself is cut off, and `Length` when it is out of range, which a
+/// zero-filled tail is.
+pub fn frame_len(bytes: [u8]) -> u64 fails { Error } {
+    if bytes.len() < 4 { fail .Incomplete }
+    let body_len = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if body_len < BODY_HEADER_LEN || body_len > FRAME_BODY_LIMIT { fail .Length }
+    ENVELOPE_LEN + body_len
+}
+
+/// Decodes the frame that `bytes` holds, exactly: a shorter slice is `Incomplete`, a longer one
+/// `Length`. The CRC is checked before any body field.
+pub fn decode(log: LogId, bytes: [u8]) -> Frame from { bytes } fails { Error } {
+    check_envelope(log, bytes)?
+    let kind = bytes[8]
+    let epoch = std.bytes.load_u64_le(bytes, 12)
+    let base_offset = std.bytes.load_u64_le(bytes, 20)
+    let count = std.bytes.load_u32_le(bytes, 28).to_u64()
+    let body_at = ENVELOPE_LEN + BODY_HEADER_LEN
+    let body: Body = if kind == KIND_GROUP {
+        .Group(decode_group(bytes, epoch, base_offset, count)?)
+    } else if kind == KIND_FOOTER {
+        .Footer(decode_footer(bytes, count)?)
+    } else if kind == KIND_SEAL {
+        check_fixed_body(bytes, count, BODY_HEADER_LEN)?
+        .Seal
+    } else if kind == KIND_CLOSE {
+        check_fixed_body(bytes, count, BODY_HEADER_LEN)?
+        .Close
+    } else if kind == KIND_LOCATOR {
+        check_fixed_body(bytes, count, LOCATOR_LEN - ENVELOPE_LEN)?
+        .Locator(std.bytes.load_u64_le(bytes, body_at))
+    } else if kind == KIND_KEY_FILTER {
+        check_keyed(count)?
+        let size = filter_size(count)
+        let rest = bytes.len() - body_at
+        check_filter_body(bytes[body_at..], count)?
+        .KeyFilter { count, filter: bytes[body_at..body_at + size], padding: rest - size }
+    } else {
+        check_keyed(count)?
+        if bytes.len() - body_at != PAGE_SIZE * page_count(count) { fail .Length }
+        .KeyIndex { count, pages: bytes[body_at..] }
+    }
+    Frame { epoch, base_offset, body }
+}
+
+/// What `decode` checks of every frame: its length, its CRC, its kind and the reserved bytes.
+priv fn check_envelope(log: LogId, bytes: [u8]) fails { Error } {
+    check_length(bytes)?
+    if read_crc(log, bytes, bytes.len()) != std.bytes.load_u32_le(bytes, 4) { fail .Crc }
+    check_kind(bytes)?
+}
+
+priv fn check_length(bytes: [u8]) fails { Error } {
+    let total = frame_len(bytes)?
+    if bytes.len() < total { fail .Incomplete }
+    if bytes.len() != total { fail .Length }
+}
+
+priv fn check_kind(bytes: [u8]) fails { Error } {
+    if bytes[8] < KIND_GROUP || bytes[8] > KIND_CLOSE { fail .Kind }
+    if bytes[9] != 0 || bytes[10] != 0 || bytes[11] != 0 { fail .Reserved }
+}
+
+/// What a group frame says of itself, without its records.
+@derive(Copy)
+pub struct GroupHeader {
+    pub epoch: u64
+    pub base_offset: u64
+    pub count: u64
+}
+
+/// The bytes that `decode_marked` works on at a time: few enough that they stay in the CPU's nearest cache.
+const MARK_STEP: u64 = 65_536
+
+/// `decode` of a frame that must be a group, which also puts the position of each record, for
+/// `entry_at`, and then the frame's length into `marks`. A failure leaves `marks` in any state.
+///
+/// It finds the records in each part of a large frame right after it took the part's CRC, while the
+/// part is in the cache. Nothing that it finds counts before the CRC of the whole frame has passed,
+/// and a frame with several faults fails as in `decode`.
+pub fn decode_marked(log: LogId, bytes: [u8], mut marks: Vec<u64>) -> GroupHeader fails { Error } {
+    marks.clear()
+    check_length(bytes)?
+    let base_offset = std.bytes.load_u64_le(bytes, 20)
+    let count = std.bytes.load_u32_le(bytes, 28).to_u64()
+    let found = try check_group_limits(bytes, base_offset, count)
+    let at = record_position(0)
+    let done = std.num.min(bytes.len(), MARK_STEP)
+    let crc = read_crc(log, bytes, done)
+    if found.is_ok() { found = try mark_records(bytes, mut at, done, count, mut marks) }
+    while done < bytes.len() {
+        let end = std.num.min(bytes.len(), done + MARK_STEP)
+        crc = crc32c_from(crc, bytes[done..end])
+        done = end
+        if found.is_ok() { found = try mark_records(bytes, mut at, done, count, mut marks) }
+    }
+    if crc != std.bytes.load_u32_le(bytes, 4) { fail .Crc }
+    check_kind(bytes)?
+    if bytes[8] != KIND_GROUP { fail .Kind }
+    found?
+    if marks.len() != count || at != bytes.len() { fail .Length }
+    marks.push(at)
+    GroupHeader { epoch: std.bytes.load_u64_le(bytes, 12), base_offset, count }
+}
+
+/// Marks the records from `at` on whose headers end by `end`, up to `count` in all.
+priv fn mark_records(bytes: [u8], mut at: u64, end: u64, count: u64, mut marks: Vec<u64>) fails { Error } {
+    let next = at
+    while marks.len() < count && next + ENTRY_HEADER_LEN <= end {
+        marks.push(next)
+        next += checked_size(bytes, next)?
+    }
+    at = next
+}
+
+priv fn check_fixed_body(frame: [u8], count: u64, body_len: u64) fails { Error } {
+    if count != 0 { fail .Count }
+    if frame.len() != ENVELOPE_LEN + body_len { fail .Length }
+}
+
+priv fn check_keyed(count: u64) fails { Error } {
+    if count > KEYED_RECORD_LIMIT { fail .Count }
+}
+
+/// A group's limits that need no record.
+priv fn check_group_limits(frame: [u8], base_offset: u64, count: u64) fails { Error } {
+    let size = frame.len() - ENVELOPE_LEN
+    if size < GROUP_HEADER_LEN || size > GROUP_BODY_LIMIT { fail .Length }
+    // The smallest record is an entry header and a one-byte stream id.
+    if count == 0 || count > (size - GROUP_HEADER_LEN) / (ENTRY_HEADER_LEN + 1) { fail .Count }
+    if base_offset > std.u64.MAX - count { fail .Offset }
+}
+
+/// What `decode_group` checks of a group, without the records after the first.
+priv fn check_group_start(frame: [u8], base_offset: u64, count: u64) fails { Error } {
+    check_group_limits(frame, base_offset, count)?
+    let rest = frame.len() - record_position(0) - checked_size(frame, record_position(0))?
+    let others = count - 1
+    if others > rest / (ENTRY_HEADER_LEN + 1) || (others == 0 && rest != 0) { fail .Length }
+}
+
+/// The size of the record at `at`, if its lengths are valid and it ends by the end of `bytes`.
+@inline
+priv fn checked_size(bytes: [u8], at: u64) -> u64 fails { Error } {
+    let rest = bytes.len() - at
+    if rest < ENTRY_HEADER_LEN { fail .Length }
+    let lengths = std.bytes.load_u64_le(bytes, at)
+    let stream_len = lengths & 0xffff
+    let klen = (lengths >> 16) & 0xffff
+    if stream_len < 1 || stream_len > STREAM_LEN_MAX { fail .Stream }
+    if klen > KEY_LEN_MAX { fail .Key }
+    let size = ENTRY_HEADER_LEN + stream_len + klen + (lengths >> 32)
+    if rest < size { fail .Length }
+    size
+}
+
+priv fn decode_group(frame: [u8], epoch: u64, base_offset: u64, count: u64) -> Group from { frame } fails { Error } {
+    check_group_limits(frame, base_offset, count)?
+    let records = frame[ENVELOPE_LEN + GROUP_HEADER_LEN..]
+    let at: u64 = 0
+    for _ in 0..count { at += checked_size(records, at)? }
+    if at != records.len() { fail .Length }
+    Group {
+        epoch,
+        base_offset,
+        append_time: std.bytes.load_u64_le(frame, ENVELOPE_LEN + BODY_HEADER_LEN),
+        count,
+        records,
+    }
+}
+
+priv fn decode_footer(frame: [u8], count: u64) -> Footer from { frame } fails { Error } {
+    let size = frame.len() - ENVELOPE_LEN
+    if size < FOOTER_HEADER_LEN { fail .Length }
+    let filter_at = std.bytes.load_u64_le(frame, ENVELOPE_LEN + BODY_HEADER_LEN)
+    if count > (size - FOOTER_HEADER_LEN) / (FOOTER_ENTRY_LEN + 1) { fail .Count }
+    let streams = frame[ENVELOPE_LEN + FOOTER_HEADER_LEN..]
+    let end = streams.len()
+    let at: u64 = 0
+    for _ in 0..count {
+        if end - at < 4 { fail .Length }
+        let stream_len = std.bytes.load_u16_le(streams, at).to_u64()
+        if std.bytes.load_u16_le(streams, at + 2) != 0 { fail .Reserved }
+        if end - at < FOOTER_ENTRY_LEN { fail .Length }
+        if stream_len < 1 || stream_len > STREAM_LEN_MAX { fail .Stream }
+        if end - at < FOOTER_ENTRY_LEN + stream_len { fail .Length }
+        at += FOOTER_ENTRY_LEN + stream_len
+    }
+    if at != end { fail .Length }
+    Footer {
+        key_filter_position: if filter_at == 0 { .None } else { .Some(filter_at) },
+        count,
+        streams,
+    }
+}
+
+/// Whether `frame` could prove the bytes before it durable, by what `decode` checks after the CRC: a group
+/// at `next` or later, or a close frame past `next`. Bytes that only look like one mostly fail here, before
+/// a CRC reads them all. Of a group's records it reads the first: all of them can take longer than the CRC.
+/// `decode` still decides validity.
+pub fn proof_candidate(frame: [u8], next: u64) -> bool {
+    if frame.len() < ENVELOPE_LEN + BODY_HEADER_LEN { return false }
+    if frame[9] != 0 || frame[10] != 0 || frame[11] != 0 { return false }
+    let base_offset = std.bytes.load_u64_le(frame, 20)
+    let count = std.bytes.load_u32_le(frame, 28).to_u64()
+    if frame[8] == KIND_GROUP {
+        base_offset >= next && (try check_group_start(frame, base_offset, count)).is_ok()
+    } else if frame[8] == KIND_CLOSE {
+        base_offset > next && (try check_fixed_body(frame, count, BODY_HEADER_LEN)).is_ok()
+    } else {
+        false
+    }
+}
+
+/// The first position in `from..until` where a frame of a kind that `proof_candidate` takes could start,
+/// or `until`: the kind and the reserved bytes there, four in all, are those of a group or a close frame.
+/// `bytes` goes on for at least 12 bytes from the last position.
+pub fn next_candidate(bytes: [u8], from: u64, until: u64) -> u64 requires until <= from || until + 11 <= bytes.len() {
+    let at = from
+    let group = std.simd.u8x16.splat(KIND_GROUP)
+    let close = std.simd.u8x16.splat(KIND_CLOSE)
+    let zero = std.simd.u8x16.splat(0)
+    // Sixteen positions at a time.
+    while at < until && until - at >= 16 {
+        let reserved = std.simd.u8x16.load_slice(bytes, at + 9) | std.simd.u8x16.load_slice(bytes, at + 10) | std.simd.u8x16.load_slice(bytes, at + 11)
+        let kind = std.simd.u8x16.load_slice(bytes, at + 8)
+        let found = (reserved == zero) & ((kind == group) | (kind == close))
+        if std.simd.boolx16.any(found) { return at + std.simd.boolx16.bitmask(found).trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < until {
+        let word = std.bytes.load_u32_le(bytes, at + 8)
+        if word == KIND_GROUP.to_u32() || word == KIND_CLOSE.to_u32() { return at }
+        at += 1
+    }
+    until
+}
+
+/// Appends an envelope still to be filled and the body header, and returns the frame's start.
+priv fn begin(mut out: std.bytes.Bytes, kind: u8, epoch: u64, base_offset: u64, count: u64, body_len: u64) -> u64 {
+    let start = out.len()
+    out.reserve(ENVELOPE_LEN + body_len)
+    out.push_u64_le(0)
+    out.push_u32_le(kind.to_u32())
+    out.push_u64_le(epoch)
+    out.push_u64_le(base_offset)
+    out.push_u32_le(count.to_u32())
+    start
+}
+
+/// Fills the envelope of the frame that starts at `start` and ends `out`.
+priv fn finish(log: LogId, mut out: std.bytes.Bytes, start: u64) {
+    out.put_u32_le(start, (out.len() - start - ENVELOPE_LEN).to_u32())
+    let crc = log.frame_crc(out.view_range(start, out.len()))
+    out.put_u32_le(start + 4, crc)
+}
+
+priv fn check_stream(stream: [u8]) fails { Error } {
+    if stream.len() < 1 || stream.len() > STREAM_LEN_MAX { fail .Stream }
+}
+
+/// The body length of a group of these records, checked against every limit of a group.
+pub fn group_body_len(entries: [Entry]) -> u64 fails { Error } {
+    if entries.len() == 0 { fail .Count }
+    let size = GROUP_HEADER_LEN
+    for entry in entries {
+        check_stream(entry.stream)?
+        if entry.key is .Some(k) {
+            if k.len() < 1 || k.len() > KEY_LEN_MAX { fail .Key }
+        }
+        // Checked term by term, so that the sum cannot overflow.
+        if entry.payload.len() > GROUP_BODY_LIMIT { fail .Length }
+        size += entry.size()
+        if size > GROUP_BODY_LIMIT { fail .Length }
+    }
+    size
+}
+
+/// Appends a group frame. On failure `out` is unchanged.
+pub fn encode_group(log: LogId, epoch: u64, base_offset: u64, append_time: u64, entries: [Entry], mut out: std.bytes.Bytes) fails { Error } {
+    let size = group_body_len(entries)?
+    if base_offset > std.u64.MAX - entries.len() { fail .Offset }
+    let start = begin(mut out, KIND_GROUP, epoch, base_offset, entries.len(), size)
+    out.push_u64_le(append_time)
+    for entry in entries {
+        out.push_u16_le(entry.stream.len().to_u16())
+        out.push_u16_le(key_len(entry).to_u16())
+        out.push_u32_le(entry.payload.len().to_u32())
+        out.push_u64_le(entry.revision)
+        out.push_bytes(entry.stream)
+        if entry.key is .Some(k) { out.push_bytes(k) }
+        out.push_bytes(entry.payload)
+    }
+    finish(log, mut out, start)
+}
+
+/// Appends a footer frame. The caller gives the tails in the format's order: by stream id as
+/// unsigned bytes. On failure `out` is unchanged.
+pub fn encode_footer(log: LogId, epoch: u64, base_offset: u64, key_filter_position: Option<u64>, tails: [StreamTail], mut out: std.bytes.Bytes) fails { Error } {
+    let size = FOOTER_HEADER_LEN
+    for tail in tails {
+        check_stream(tail.stream)?
+        size += FOOTER_ENTRY_LEN + tail.stream.len()
+        if size > FRAME_BODY_LIMIT { fail .Length }
+    }
+    let start = begin(mut out, KIND_FOOTER, epoch, base_offset, tails.len(), size)
+    out.push_u64_le(key_filter_position ?? 0)
+    for tail in tails {
+        // The stream length, then two reserved bytes.
+        out.push_u32_le(tail.stream.len().to_u32())
+        out.push_u64_le(tail.last_revision)
+        out.push_u64_le(tail.last_offset)
+        out.push_u64_le(tail.last_position)
+        out.push_bytes(tail.stream)
+    }
+    finish(log, mut out, start)
+}
+
+pub fn encode_seal(log: LogId, epoch: u64, base_offset: u64, mut out: std.bytes.Bytes) {
+    let start = begin(mut out, KIND_SEAL, epoch, base_offset, 0, BODY_HEADER_LEN)
+    finish(log, mut out, start)
+}
+
+pub fn encode_close(log: LogId, epoch: u64, base_offset: u64, mut out: std.bytes.Bytes) {
+    let start = begin(mut out, KIND_CLOSE, epoch, base_offset, 0, BODY_HEADER_LEN)
+    finish(log, mut out, start)
+}
+
+pub fn encode_locator(log: LogId, epoch: u64, base_offset: u64, footer_position: u64, mut out: std.bytes.Bytes) {
+    let start = begin(mut out, KIND_LOCATOR, epoch, base_offset, 0, LOCATOR_LEN - ENVELOPE_LEN)
+    out.push_u64_le(footer_position)
+    finish(log, mut out, start)
+}

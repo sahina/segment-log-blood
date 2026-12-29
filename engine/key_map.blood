@@ -1,0 +1,168 @@
+/// A segment's exact key map (rust: engine/keys/key_map.rs). Its keys lie one after another in one
+/// buffer, so that freeing a map is a few frees, not one for each key.
+namespace segment_log.engine
+
+/// A table moves its slots when it grows, and the writer waits. Each of many small tables moves only
+/// its own part, at another time than the others.
+priv const TABLES: u64 = 64
+priv const FIRST_SLOTS: u64 = 8
+
+/// Where a keyed record is: the file position of its group's frame, and its index in that group. A
+/// record of the group being gathered has the position where that group will go, which no durable
+/// frame has.
+@derive(Copy, Eq, Show)
+pub struct KeyPlace {
+    pub position: u32
+    pub record: u32
+}
+
+@derive(Copy)
+priv struct MapEntry {
+    /// Where the key ends in `bytes`. It starts where the entry before it ends. A segment's keys fit
+    /// (`KEYED_RECORD_LIMIT` keys of `KEY_LEN_MAX` bytes).
+    end: u32
+    at: KeyPlace
+}
+
+pub struct KeyMap {
+    /// Keys can come from untrusted clients.
+    priv sip: std.crypto.SipKey
+    /// Each table is open-addressed, and empty until its first key. A slot is a key's tag (the high
+    /// half of its hash) and its entry's number plus one, or 0. No key is ever removed.
+    priv tables: Vec<Vec<u64>>
+    /// The keys in each table.
+    priv used: Vec<u64>
+    priv entries: Vec<MapEntry>
+    priv bytes: std.bytes.Bytes
+}
+
+pub fn KeyMap.new(sip: std.crypto.SipKey) -> KeyMap { key_map(sip, 0, 0) }
+
+/// An empty map with room for as many keys and key bytes as `other` holds.
+pub fn KeyMap.sized_like(other: KeyMap) -> KeyMap { key_map(other.sip, other.entries.len(), other.bytes.len()) }
+
+priv fn key_map(sip: std.crypto.SipKey, keys: u64, bytes: u64) -> KeyMap {
+    let tables: Vec<Vec<u64>> = Vec.with_capacity(TABLES)
+    let each = (keys + TABLES - 1) / TABLES
+    let slots = if each == 0 { 0 } else { FIRST_SLOTS }
+    while slots > 0 && !has_room(slots, each) { slots *= 2 }
+    for _ in 0..TABLES { tables.push(Vec.filled(slots, 0)) }
+    KeyMap { sip, tables, used: Vec.filled(TABLES, 0), entries: Vec.with_capacity(keys), bytes: std.bytes.Bytes.with_capacity(bytes) }
+}
+
+/// Whether a table of `slots` may hold `keys`: three quarters of it at most, so a probe is short and
+/// always ends at a free slot.
+priv fn has_room(slots: u64, keys: u64) -> bool { 4 * keys <= 3 * slots }
+
+/// Makes room for `keys` keys in all, if they spread evenly, so that no table grows before that.
+pub fn KeyMap.reserve(mut m: KeyMap, keys: u64) {
+    if keys <= m.entries.len() { return }
+    m.entries.reserve(keys - m.entries.len())
+    let each = (keys + TABLES - 1) / TABLES
+    for t in 0..TABLES {
+        let slots = m.tables[t].len()
+        while !has_room(slots, each) { slots = std.num.max(FIRST_SLOTS, 2 * slots) }
+        if slots > m.tables[t].len() { resize(mut m, t, slots) }
+    }
+}
+
+pub fn KeyMap.len(m: KeyMap) -> u64 { m.entries.len() }
+
+/// How many keys fit before a table grows, if they spread evenly.
+pub fn KeyMap.capacity(m: KeyMap) -> u64 {
+    let room: u64 = 0
+    for table in m.tables { room += table.len() / 4 * 3 }
+    std.num.min(room, m.entries.cap())
+}
+
+pub fn KeyMap.get(m: KeyMap, key: [u8]) -> Option<KeyPlace> { place_of(m, m.sip.hash13(key), key) }
+
+/// A key that the map already holds gets the new place.
+pub fn KeyMap.insert(mut m: KeyMap, key: [u8], at: KeyPlace) {
+    let hash = m.sip.hash13(key)
+    insert_hashed(mut m, hash, key, at)
+}
+
+/// The hash of `key` for `insert_hashed`, and the first slot that the insert will look at. An insert mostly
+/// waits for that slot's memory. Whoever reads the slots of many keys before it inserts the first makes
+/// those waits overlap.
+pub fn KeyMap.look(m: KeyMap, key: [u8]) -> (u64, u64) {
+    let hash = m.sip.hash13(key)
+    let tag = tag_of(hash)
+    let table: view Vec<u64> = m.tables[table_of(tag)]
+    (hash, if table.len() == 0 { 0 } else { table[tag & (table.len() - 1)] })
+}
+
+/// What the key index of the map's segment holds.
+pub fn KeyMap.index_entries(m: KeyMap, hash: KeyHash) -> Vec<segment_log.codec.KeyEntry> {
+    let all: Vec<segment_log.codec.KeyEntry> = Vec.with_capacity(m.entries.len())
+    for i in 0..m.entries.len() {
+        let at = m.entries[i].at
+        all.push(segment_log.codec.KeyEntry { hash: hash.of(key_at(m, i)), position: at.position, record: at.record })
+    }
+    all
+}
+
+priv fn key_at(m: KeyMap, entry: u64) -> [u8] from { m } {
+    let start: u64 = if entry == 0 { 0 } else { m.entries[entry - 1].end.to_u64() }
+    m.bytes.view_range(start, m.entries[entry].end.to_u64())
+}
+
+priv fn tag_of(hash: u64) -> u64 { hash >> 32 }
+
+/// The tag's top bits choose the table, and its low bits the slot.
+priv fn table_of(tag: u64) -> u64 { tag >> 26 }
+
+/// The slot that holds `key`, or the free slot where it belongs. The table has a free slot.
+priv fn slot_of(m: KeyMap, tag: u64, key: [u8]) -> u64 {
+    let table: view Vec<u64> = m.tables[table_of(tag)]
+    let mask = table.len() - 1
+    let slot = tag & mask
+    loop {
+        let found = table[slot]
+        if found == 0 { return slot }
+        if found >> 32 == tag && std.slice.eq(key_at(m, (found & 0xffff_ffff) - 1), key) { return slot }
+        slot = (slot + 1) & mask
+    }
+}
+
+priv fn place_of(m: KeyMap, hash: u64, key: [u8]) -> Option<KeyPlace> {
+    let tag = tag_of(hash)
+    if m.tables[table_of(tag)].len() == 0 { return .None }
+    let found = m.tables[table_of(tag)][slot_of(m, tag, key)]
+    if found == 0 { .None } else { .Some(m.entries[(found & 0xffff_ffff) - 1].at) }
+}
+
+/// `insert` of a key whose hash `look` gave.
+pub fn insert_hashed(mut m: KeyMap, hash: u64, key: [u8], at: KeyPlace) {
+    let tag = tag_of(hash)
+    let t = table_of(tag)
+    if !has_room(m.tables[t].len(), m.used[t] + 1) { grow(mut m, t) }
+    let slot = slot_of(m, tag, key)
+    let found = m.tables[t][slot]
+    if found != 0 {
+        m.entries[(found & 0xffff_ffff) - 1].at = at
+        return
+    }
+    m.bytes.push_bytes(key)
+    m.entries.push(MapEntry { end: m.bytes.len().to_u32(), at })
+    m.tables[t][slot] = (tag << 32) | m.entries.len()
+    m.used[t] += 1
+}
+
+priv fn grow(mut m: KeyMap, t: u64) {
+    let slots = std.num.max(FIRST_SLOTS, 2 * m.tables[t].len())
+    resize(mut m, t, slots)
+}
+
+/// Gives one table `slots` slots, a power of two and more than it has. The tags are all that it needs.
+priv fn resize(mut m: KeyMap, t: u64, slots: u64) {
+    let old = std.mem.replace(mut m.tables[t], Vec.filled(slots, 0))
+    let mask = slots - 1
+    for found in old {
+        if found == 0 { continue }
+        let slot = (found >> 32) & mask
+        while m.tables[t][slot] != 0 { slot = (slot + 1) & mask }
+        m.tables[t][slot] = found
+    }
+}

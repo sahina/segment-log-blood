@@ -1,0 +1,798 @@
+/// Reads of segment files: a sealed log's, and a writable log's rolled and active segments
+/// (rust: engine/view.rs).
+///
+/// One buffer holds a window of one segment file, and records are copied from it once: into a batch's
+/// own buffer, so that a warm read allocates nothing, or into records that own their bytes. A segment's sparse frame table is
+/// built by one walk of its frame headers and kept under a byte budget. The frame that the last
+/// read stopped in stays checked, so the reads that go on from there check no CRC again.
+///
+/// Segments are numbered from 0, oldest first. A segment keeps its number when it rolls.
+namespace segment_log.engine
+
+/// File handles that one log keeps open for all its reads, as Rust keeps (rust: storage/real.rs).
+pub const READ_HANDLES: u64 = 8
+/// A frame envelope and its body header.
+const FRAME_PREFIX: u64 = 32
+/// What a kept table costs: Rust's sizes, so that one budget keeps the same tables.
+const TABLE_OVERHEAD: u64 = 64
+const TABLE_ENTRY: u64 = 24
+
+@derive(Copy)
+pub struct ReadLimits {
+    /// The length of file position that reads work in: a table keeps one frame for each. At least
+    /// 32, a frame header.
+    pub window: u64 = 65_536
+    /// The bytes that the frame tables of one log may hold.
+    pub table_budget: u64 = 25_165_824
+}
+
+/// One segment, as reads walk it.
+@derive(Copy, Eq, Show)
+pub struct ReadSegment {
+    pub base: u64
+    /// The offset just past the segment's last durable record.
+    pub next: u64
+    /// Where the durable group frames end: the end of the active segment's newest group, the key
+    /// filter's position in a rolled segment, or the final footer's in a sealed log.
+    pub groups_end: u64
+    /// The lowest and highest epoch that a frame of this segment may carry.
+    pub epoch_low: u64
+    pub epoch_high: u64
+    /// Whether the segment's format version lets it hold close frames.
+    pub closes: bool
+}
+
+/// Where a group frame is, and the offset of its first record.
+@derive(Copy, Eq, Show)
+pub struct GroupStart {
+    pub position: u64
+    pub base: u64
+}
+
+/// Whether a frame at `position` is the first at or after a window boundary, given the position of
+/// the frame before it.
+priv fn is_kept(previous: Option<u64>, position: u64, window: u64) -> bool {
+    match previous {
+        .Some(before) => position / window > before / window,
+        .None => true,
+    }
+}
+
+/// The frames of a segment that its table keeps.
+pub fn sparse(groups: [GroupStart], window: u64) -> Vec<GroupStart> {
+    let kept: Vec<GroupStart> = []
+    let previous: Option<u64> = Option.None
+    for group in groups {
+        if is_kept(previous, group.position, window) { kept.push(group) }
+        previous = Option.Some(group.position)
+    }
+    kept
+}
+
+/// How many groups start at or before offset `from`.
+priv fn groups_until(groups: [GroupStart], from: u64) -> u64 {
+    let low: u64 = 0
+    let high = groups.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if groups[middle].base <= from { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Where in a segment to start a read.
+@derive(Copy)
+pub struct ReadStart {
+    /// A frame at or before the one that holds the first offset.
+    pub frame: GroupStart
+    /// About where in the file the records asked for end. It decides only how much the first file read takes.
+    pub stop: u64
+}
+
+/// The start for `max` records from offset `from`, given every group of a segment, and where they end.
+pub fn start_in_groups(groups: [GroupStart], groups_end: u64, from: u64, max: u64) -> ReadStart {
+    let before = groups_until(groups, from)
+    let after = groups_until(groups, end_offset(from, max) - 1)
+    ReadStart {
+        frame: groups[if before == 0 { 0u64 } else { before - 1 }],
+        // With the header of the frame after them, which `follows` looks at.
+        stop: if after < groups.len() { std.num.min(groups[after].position + FRAME_PREFIX, groups_end) } else { groups_end },
+    }
+}
+
+/// The offset just past `max` records from `from`.
+priv fn end_offset(from: u64, max: u64) -> u64 { if from > std.u64.MAX - max { std.u64.MAX } else { from + max } }
+
+/// The start for `max` records from offset `from`, given the frames of a segment that its table keeps.
+/// The records asked for are taken to be as large as the ones around `from`, plus a margin.
+priv fn start_in_table(kept: [GroupStart], info: ReadSegment, from: u64, max: u64) -> ReadStart {
+    let before = groups_until(kept, from)
+    let index = if before == 0 { 0u64 } else { before - 1 }
+    let frame = kept[index]
+    let after = if index + 1 < kept.len() { kept[index + 1] } else { GroupStart { position: info.groups_end, base: info.next } }
+    // Divided first, so that no product overflows: a record takes at least 17 bytes.
+    let size = (after.position - frame.position) / std.num.max(after.base - frame.base, 1) + 1
+    let records = std.num.min(end_offset(from, max), info.next) - frame.base
+    let room = info.groups_end - frame.position
+    let length = if records > room / size { room } else { records * size }
+    ReadStart { frame, stop: frame.position + std.num.min(room, length + length / 8 + FRAME_PREFIX) }
+}
+
+priv struct FrameTable {
+    /// Empty until a read walks the segment or a roll leaves its table, and again after eviction.
+    kept: Vec<GroupStart>
+    used: u64
+}
+
+/// The sparse frame tables of segments that take no more groups, by segment number.
+pub struct FrameTables {
+    priv tables: Vec<FrameTable>
+    priv budget: u64
+    priv charged: u64
+    priv uses: u64
+}
+
+pub fn FrameTables.new(budget: u64) -> FrameTables {
+    FrameTables { tables: Vec.new<FrameTable>(), budget, charged: 0, uses: 0 }
+}
+
+/// What a kept table of `entries` frames costs.
+priv fn table_charge(entries: u64) -> u64 { TABLE_OVERHEAD + entries * TABLE_ENTRY }
+
+/// The frame to start at for offset `from`, if the segment's table is here.
+priv fn table_start(mut t: FrameTables, segment: u64, info: ReadSegment, from: u64, max: u64) -> Option<ReadStart> {
+    if segment >= t.tables.len() || t.tables[segment].kept.len() == 0 { return Option.None }
+    t.uses += 1
+    t.tables[segment].used = t.uses
+    Option.Some(start_in_table(t.tables[segment].kept.view_of(), info, from, max))
+}
+
+/// Keeps a segment's table, and drops the least recently used ones until the budget holds. The new
+/// one stays even alone over the budget, so the read that built it is the only walk it costs. It is
+/// a function of the segment's bytes, so it does not matter which of two readers built it.
+pub fn keep_table(mut t: FrameTables, segment: u64, move kept: Vec<GroupStart>) {
+    if kept.len() == 0 { return }
+    while t.tables.len() <= segment { t.tables.push(FrameTable { kept: Vec.new<GroupStart>(), used: 0 }) }
+    let before = t.tables[segment].kept.len()
+    if before > 0 { t.charged -= table_charge(before) }
+    t.uses += 1
+    t.charged += table_charge(kept.len())
+    t.tables[segment].kept = move kept
+    t.tables[segment].used = t.uses
+    while t.charged > t.budget {
+        let oldest = t.tables.len()
+        let oldest_use = std.u64.MAX
+        for i in 0..t.tables.len() {
+            if i != segment && t.tables[i].kept.len() > 0 && t.tables[i].used < oldest_use {
+                oldest = i
+                oldest_use = t.tables[i].used
+            }
+        }
+        if oldest == t.tables.len() { return }
+        t.charged -= table_charge(t.tables[oldest].kept.len())
+        t.tables[oldest].kept = Vec.new<GroupStart>()
+    }
+}
+
+/// What all reads of one log share.
+pub struct ReadSource {
+    pub log: segment_log.codec.LogId
+    pub dir: str
+    pub window: u64
+    pub tables: std.sync.Mutex<FrameTables>
+    /// Open segment files, most recently used last. A process can have few descriptors, and a writer
+    /// that gets none for its next segment stops the log. So the readers and the key lookups of one
+    /// log share these, however many there are.
+    priv files: std.sync.Mutex<Vec<OpenFile>>
+}
+
+priv struct OpenFile {
+    /// The segment's first offset, which names its file.
+    base: u64
+    file: std.sync.Shared<std.os.Fd>
+}
+
+pub fn ReadSource.new(log: segment_log.codec.LogId, dir: str, limits: ReadLimits) -> ReadSource {
+    let files = Vec.new_linear<OpenFile>()
+    files.reserve(READ_HANDLES)
+    ReadSource { log, dir: dir.clone(), window: limits.window, tables: std.sync.Mutex.new(FrameTables.new(limits.table_budget)), files: std.sync.Mutex.new(move files) }
+}
+
+pub fn ReadSource.free(move s: ReadSource) needs { std.sys.Fs } {
+    let ReadSource { log: _, dir: _, window: _, tables, files } = move s
+    let _ = std.sync.Mutex.into_inner(move tables)
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move files)) { move f: OpenFile => drop_open(.Some(move f)) }
+}
+
+/// The kept file of the segment at `base`, which becomes the most recently used.
+priv fn kept_file(mut files: Vec<OpenFile>, base: u64) -> Option<std.sync.Shared<std.os.Fd>> {
+    let count = files.len_linear()
+    for i in 0..count {
+        if files.view_linear()[i].base != base { continue }
+        if i + 1 < count {
+            match move std.Vec.try_remove(mut files, i) { .Some(f) => files.push_linear(move f), .None => {} }
+        }
+        return .Some(files.view_linear()[count - 1].file.share())
+    }
+    .None
+}
+
+/// The file of the segment at offset `base`, open for reads. `drop_file` must take it back, after one
+/// read: only while it is out can the log have a descriptor more than it keeps.
+priv fn open_file(s: ReadSource, base: u64) -> std.sync.Shared<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept = s.files.with { mut files => kept_file(mut files, base) }
+    match move kept { .Some(file) => return move file, .None => {} }
+    // Not under the lock, so that nobody's read waits for another's open or close.
+    let fd: std.os.Fd = std.sys.Fs.open(segment_path(s.dir, base), .Read)?
+    let file = std.sync.Shared.new(move fd)
+    let slot = Option.Some(OpenFile { base, file: file.share() })
+    let spare = s.files.with { mut files =>
+        match move std.mem.replace(mut slot, Option.None) { .Some(one) => keep_file(mut files, move one), .None => Option<OpenFile>.None }
+    }
+    drop_open(move slot)
+    drop_open(move spare)
+    file
+}
+
+/// Keeps `one`. Returns what the log then does not keep: the file that was used longest ago, or `one`
+/// itself when another read opened the same file meanwhile.
+priv fn keep_file(mut files: Vec<OpenFile>, move one: OpenFile) -> Option<OpenFile> {
+    for f in files.view_linear() { if f.base == one.base { return .Some(move one) } }
+    let oldest = if files.len_linear() < READ_HANDLES { .None } else { std.Vec.try_remove(mut files, 0) }
+    files.push_linear(move one)
+    oldest
+}
+
+/// Closes the file if it is not kept and no other read is on it.
+priv fn drop_file(move file: std.sync.Shared<std.os.Fd>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with(move file) { move fd: std.os.Fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn drop_open(move open: Option<OpenFile>) needs { std.sys.Fs } {
+    match move open {
+        .Some(f) => {
+            let OpenFile { base: _, file } = move f
+            drop_file(move file)
+        },
+        .None => {},
+    }
+}
+
+/// `Fs.read_at` from the file of the segment at offset `base`.
+pub fn read_file(s: ReadSource, base: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = open_file(s, base)?
+    let got: Result<u64, std.sys.IoError> = std.sync.Shared.with(file) { fd => try std.sys.Fs.read_at(fd, at, len, mut into) }
+    drop_file(move file)
+    got?
+}
+
+/// The last group frame a read went through, with its CRC checked.
+@derive(Copy)
+priv struct HeldFrame {
+    segment: u64
+    position: u64
+    length: u64
+    base: u64
+    count: u64
+    epoch: u64
+    /// The window's `loads` when the frame was checked. A later read of the file voids the check.
+    loads: u64
+}
+
+/// The buffers of one read at a time.
+pub struct ReadState {
+    priv window: SealedFileWindow
+    priv held: Option<HeldFrame>
+    /// The byte position of each record in the held frame, then the frame's length.
+    priv marks: Vec<u64>
+    /// Whether the read at hand may have used bytes that an earlier one loaded.
+    priv leftover: bool
+    /// Where the read at hand starts in its segment, by the log's or a table's word; 0 before that is known.
+    priv begin: u64
+    /// Whether the read at hand went on from the held frame, and not from a place that the log or a table names.
+    priv went_on: bool
+    /// The segments that the read at hand goes through (`view.blood`).
+    pub plan: Vec<ReadSegment>
+    /// Groups to go on at when the walk fails before them (`view.blood`): the log knows that no group is
+    /// between the failure and them, only close frames.
+    pub detours: Vec<GroupStart>
+}
+
+pub fn ReadState.new() -> ReadState {
+    ReadState { window: SealedFileWindow.new(), held: Option.None, marks: Vec.new<u64>(), leftover: false, begin: 0, went_on: false, plan: Vec.new<ReadSegment>(), detours: Vec.new<GroupStart>() }
+}
+
+/// A sealed log, read by one task at a time.
+pub linear struct SealedView {
+    priv source: ReadSource
+    priv segments: Vec<ReadSegment>
+    priv heads: std.SecureMap<Vec<u8>, segment_log.StreamHead>
+    priv watermark: u64
+    priv state: ReadState
+}
+
+/// The records of one read: their entries as the group frames hold them, one after another.
+pub struct SealedBatch {
+    pub first: u64
+    pub entries: std.bytes.Bytes
+    /// Where each record's entry starts in `entries`.
+    pub starts: Vec<u64>
+}
+
+pub fn SealedBatch.new() -> SealedBatch {
+    SealedBatch { first: 0, entries: std.bytes.Bytes.new(), starts: Vec.new<u64>() }
+}
+
+pub fn SealedBatch.clear(mut b: SealedBatch) {
+    b.first = 0
+    b.entries.clear()
+    b.starts.clear()
+}
+
+pub fn SealedView.new(move survey: SealedSurvey, dir: str, limits: ReadLimits) -> SealedView {
+    let SealedSurvey { log_id, segments, heads, watermark } = move survey
+    SealedView { source: ReadSource.new(log_id, dir, limits), segments, heads, watermark, state: ReadState.new() }
+}
+
+pub fn SealedView.close(move v: SealedView) needs { std.sys.Fs } {
+    let SealedView { source, segments: _, heads: _, watermark: _, state: _ } = move v
+    ReadSource.free(move source)
+}
+
+pub fn SealedView.watermark(v: SealedView) -> u64 { v.watermark }
+
+pub fn SealedView.stream_head(v: SealedView, stream: [u8]) -> Option<segment_log.StreamHead> {
+    match v.heads.index_of_slice_opt(stream) {
+        .Some(i) => Option.Some(v.heads.values_view()[i]),
+        .None => Option.None,
+    }
+}
+
+/// `SealedFileWindow.fill` from segment number `segment`, whose bytes a read takes up to its last group,
+/// `ahead` bytes at once. It opens the file only if the window lacks some of them.
+@inline
+priv fn fill_window(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment, position: u64, need: u64, ahead: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if v.window.holds(segment, position, need) { true } else { load_window(s, mut v, segment, info, position, need, ahead)? }
+}
+
+@inline(never)
+priv fn load_window(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment, position: u64, need: u64, ahead: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing = v.window.make_room(segment, position, need, ahead, info.groups_end)
+    // Nothing old is used so far. A load further on can be at a place that an old header led to.
+    if missing.at == position && position == v.begin { v.leftover = false }
+    let _ = read_file(s, info.base, missing.at, missing.len, mut v.window.bytes)?
+    // A file that was cut can give less than a whole window, and still all that is needed.
+    let _ = v.window.filled(segment, position, true)
+    v.window.holds(segment, position, need)
+}
+
+/// What the first file read of a read that starts at `start` takes: up to about where its records end,
+/// but no more than a window when that is past what `left` bytes of records can need, and two at most.
+priv fn first_length(start: ReadStart, window: u64, left: u64) -> u64 {
+    let length = start.stop - start.frame.position
+    if length <= window { length } else if left < length { window } else { std.num.min(length, 2 * window) }
+}
+
+/// A group frame's header, if `prefix` is that of a group that follows offset `next` at an epoch
+/// from `floor` to the segment's highest, and ends by the segment's groups.
+@derive(Copy)
+priv struct GroupAt {
+    length: u64
+    count: u64
+    epoch: u64
+}
+
+@inline
+priv fn group_at(prefix: [u8], position: u64, next: u64, floor: u64, epoch_high: u64, limit: u64) -> Option<GroupAt> {
+    let body = std.bytes.load_u32_le(prefix, 0).to_u64()
+    let epoch = std.bytes.load_u64_le(prefix, 12)
+    let base = std.bytes.load_u64_le(prefix, 20)
+    let count = std.bytes.load_u32_le(prefix, 28).to_u64()
+    let valid = body >= segment_log.codec.GROUP_HEADER_LEN && body <= segment_log.codec.GROUP_BODY_LIMIT && position + 8 + body <= limit && prefix[8] == segment_log.codec.KIND_GROUP && epoch >= floor && epoch <= epoch_high && base == next && count > 0 && base <= std.u64.MAX - count
+    if valid { Option.Some(GroupAt { length: 8 + body, count, epoch }) } else { Option.None }
+}
+
+/// The epoch of a close frame that is all of `prefix`, if it passes its CRC and follows offset
+/// `next` at an epoch from `floor` to the segment's highest. A group's body is longer, so a group
+/// costs no CRC here.
+priv fn close_at(log_id: segment_log.codec.LogId, prefix: [u8], next: u64, floor: u64, epoch_high: u64) -> Option<u64> {
+    if std.bytes.load_u32_le(prefix, 0).to_u64() != segment_log.codec.BODY_HEADER_LEN { return .None }
+    match try segment_log.codec.decode(log_id, prefix) {
+        .Ok(frame) => {
+            if frame.body is .Close && frame.base_offset == next && frame.epoch >= floor && frame.epoch <= epoch_high {
+                Option.Some(frame.epoch)
+            } else {
+                Option.None
+            }
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+/// Walks every group frame's header in the segment, and returns its sparse table. A read checks each
+/// frame's CRC when it decodes the frame.
+priv fn walk_segment(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment) -> Vec<GroupStart> needs { std.sys.Fs } fails { segment_log.ReadError, std.sys.IoError } {
+    let end = info.groups_end
+    let next = info.base
+    let floor = info.epoch_low
+    let position = segment_log.codec.HEADER_LEN
+    let previous: Option<u64> = Option.None
+    let kept: Vec<GroupStart> = []
+    while position < end {
+        if end - position < FRAME_PREFIX || !fill_window(s, mut v, segment, info, position, FRAME_PREFIX, s.window)? {
+            fail segment_log.ReadError.Corrupt { segment: info.base, position }
+        }
+        let prefix = v.window.at(position, FRAME_PREFIX)
+        if info.closes && close_at(s.log, prefix, next, floor, info.epoch_high) is .Some(epoch) {
+            floor = epoch
+            position += FRAME_PREFIX
+            continue
+        }
+        match group_at(prefix, position, next, floor, info.epoch_high, end) {
+            .Some(group) => {
+                if is_kept(previous, position, s.window) { kept.push(GroupStart { position, base: next }) }
+                previous = Option.Some(position)
+                next += group.count
+                floor = group.epoch
+                position += group.length
+            },
+            .None => fail segment_log.ReadError.Corrupt { segment: info.base, position },
+        }
+    }
+    if next != info.next { fail segment_log.ReadError.Corrupt { segment: info.base, position } }
+    kept
+}
+
+/// The frame to start at for offset `from`, from the segment's table, which it builds if it must.
+priv fn segment_start(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment, from: u64, max: u64) -> ReadStart needs { std.sys.Fs } fails { segment_log.ReadError, std.sys.IoError } {
+    if s.tables.with({ mut t => table_start(mut t, segment, info, from, max) }) is .Some(start) { return start }
+    let slot = Option.Some(walk_segment(s, mut v, segment, info)?)
+    // A segment with a record has a group, so the table is never empty here.
+    let found = s.tables.with { mut t =>
+        if std.mem.replace(mut slot, Option.None) is .Some(kept) { keep_table(mut t, segment, kept) }
+        table_start(mut t, segment, info, from, max)
+    }
+    found ?? ReadStart { frame: GroupStart { position: segment_log.codec.HEADER_LEN, base: info.base }, stop: info.groups_end }
+}
+
+/// Checks the group frame at `position`, CRC first, and notes where its records are.
+priv fn check_frame(log: segment_log.codec.LogId, mut v: ReadState, position: u64, length: u64, next: u64, count: u64) -> bool {
+    match try segment_log.codec.decode_marked(log, v.window.at(position, length), mut v.marks) {
+        .Ok(group) => group.base_offset == next && group.count == count,
+        .Err(_) => false,
+    }
+}
+
+/// Whether the window, which holds a checked group that ends at `at` with offset `after`, shows that the next frame goes on
+/// from there: the usual answer to `follows`, without a call.
+@inline
+priv fn fits_next(v: ReadState, info: ReadSegment, at: u64, after: u64) -> bool {
+    let bytes = v.window.bytes.view_of()
+    // Of the frame's header, its base offset and what comes after it.
+    let index = at - v.window.start + 20
+    index + 12 <= bytes.len() && std.bytes.load_u64_le(bytes, index) == after && after <= info.next
+}
+
+/// Whether the records of the checked group at `position` end, at offset `after`, where the log goes on:
+/// at the segment's end, or at the offset that the next frame starts from. A group that claims more
+/// or fewer records than it should passes its own CRC. When the next frame is the wrong one, its own
+/// check reports it, not this one. Only for a group that `fits_next` does not settle.
+@inline(never)
+priv fn follows(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment, position: u64, length: u64, after: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = position + length
+    if at == info.groups_end { return after == info.next }
+    if after > info.next { return false }
+    // A file that was cut has no header here.
+    if !v.window.holds(segment, at, FRAME_PREFIX) { return true }
+    !next_is_right(s, mut v, segment, info, position, length)?
+}
+
+/// The offset that a frame with this prefix starts from.
+priv fn base_offset(prefix: [u8]) -> u64 { std.bytes.load_u64_le(prefix, 20) }
+
+/// Whether the frame after the `length` bytes at `position` passes its CRC and its own records end where
+/// the log goes on, as far as the file shows. The window keeps the `length` bytes.
+@inline(never)
+priv fn next_is_right(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment, position: u64, length: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = position + length
+    let size = 8 + std.bytes.load_u32_le(v.window.at(at, FRAME_PREFIX), 0).to_u64()
+    if size > info.groups_end - at { return false }
+    let wanted = std.num.min(length + size + FRAME_PREFIX, info.groups_end - position)
+    if !fill_window(s, mut v, segment, info, position, wanted, s.window)? && !v.window.holds(segment, at, size) { return false }
+    let Result.Ok(next) = try segment_log.codec.decode(s.log, v.window.at(at, size)) else { return false }
+    let records = std.bytes.load_u32_le(v.window.at(at, FRAME_PREFIX), 28).to_u64()
+    if next.base_offset > std.u64.MAX - records { return false }
+    let end = next.base_offset + records
+    if at + size == info.groups_end { return end == info.next }
+    !v.window.holds(segment, at + size, FRAME_PREFIX) || base_offset(v.window.at(at + size, FRAME_PREFIX)) == end
+}
+
+/// How many of a checked frame's records, from record `first` up to the returned one, a read takes that
+/// has `held` records already and room for `left` bytes more, and whether it then is full. The first
+/// record of a read fits whatever its size.
+priv fn fitting(marks: [u64], first: u64, held: u64, max: u64, mut left: u64) -> (u64, bool) {
+    let count = marks.len() - 1
+    let wanted = first + std.num.min(count - first, max - held)
+    // The headers count here, so more room than this leaves some after the last record.
+    let bytes = marks[wanted] - marks[first]
+    if left > bytes {
+        left -= bytes - (wanted - first) * segment_log.codec.ENTRY_HEADER_LEN
+        return (wanted, held + (wanted - first) == max)
+    }
+    let stop = first
+    while stop < wanted {
+        let size = marks[stop + 1] - marks[stop] - segment_log.codec.ENTRY_HEADER_LEN
+        if size > left && held + (stop - first) > 0 { return (stop, true) }
+        stop += 1
+        left = if left > size { left - size } else { 0u64 }
+        // With no room left the next record cannot fit, because a stream id is never empty.
+        if left == 0 { return (stop, true) }
+    }
+    (stop, held + (stop - first) == max)
+}
+
+/// Where a read puts the records it takes.
+pub trait ReadOutput {
+    fn count(o: Self) -> u64;
+    fn reset(mut o: Self);
+    /// Takes the records `first..stop` of a checked frame, which start at `marks`. `offset` is the
+    /// offset of record `first`, and `max` the most records that the read takes in all.
+    fn take(mut o: Self, frame: [u8], marks: [u64], first: u64, stop: u64, offset: u64, max: u64);
+}
+
+impl ReadOutput for SealedBatch {
+    fn count(o: SealedBatch) -> u64 { o.starts.len() }
+    fn reset(mut o: SealedBatch) { o.clear() }
+    fn take(mut o: SealedBatch, frame: [u8], marks: [u64], first: u64, stop: u64, offset: u64, max: u64) {
+        if o.starts.len() == 0 {
+            o.first = offset
+            o.starts.reserve(std.num.max(stop - first, std.num.min(max, FIRST_RECORDS)))
+        }
+        let base = o.entries.len()
+        let from = marks[first]
+        for mark in marks[first..stop] { o.starts.push(base + mark - from) }
+        o.entries.push_bytes(frame[from..marks[stop]])
+    }
+}
+
+/// The records of one read, with bytes of their own, copied straight from the checked frames.
+pub struct OwnedRecords {
+    pub records: Vec<segment_log.Record>
+}
+
+/// What the first records of a read make room for, unless it takes fewer: a read of small groups
+/// then grows its buffer rarely.
+priv const FIRST_RECORDS: u64 = 64
+
+impl ReadOutput for OwnedRecords {
+    fn count(o: OwnedRecords) -> u64 { o.records.len() }
+    fn reset(mut o: OwnedRecords) { o.records.clear() }
+    fn take(mut o: OwnedRecords, frame: [u8], marks: [u64], first: u64, stop: u64, offset: u64, max: u64) {
+        if o.records.len() == 0 { o.records.reserve(std.num.max(stop - first, std.num.min(max, FIRST_RECORDS))) }
+        for i in first..stop {
+            let entry = segment_log.codec.entry_at(frame, marks[i])
+            let key: Option<Vec<u8>> = Option.None
+            if entry.key is .Some(k) { key = Option.Some(std.slice.to_vec(k)) }
+            o.records.push(segment_log.Record {
+                offset: offset + (i - first),
+                stream: std.slice.to_vec(entry.stream),
+                revision: entry.revision,
+                key: move key,
+                payload: std.slice.to_vec(entry.payload),
+            })
+        }
+    }
+}
+
+/// The next frame of a segment that a read looks at.
+@derive(Copy)
+priv struct Cursor {
+    position: u64
+    /// The offset of its first record.
+    next: u64
+    /// The lowest epoch that it may carry.
+    floor: u64
+}
+
+/// Steps over the group frames before offset `from` whose headers `bytes`, from file position `start`,
+/// has. It stops at whatever else it meets, which the caller then looks at.
+priv fn skip_groups(bytes: [u8], start: u64, info: ReadSegment, from: u64, first: Cursor) -> Cursor {
+    let c = first
+    while c.position - start + FRAME_PREFIX <= bytes.len() {
+        let at = c.position - start
+        match group_at(bytes[at..at + FRAME_PREFIX], c.position, c.next, c.floor, info.epoch_high, info.groups_end) {
+            .Some(group) => {
+                if c.next + group.count > from { return c }
+                c = Cursor { position: c.position + group.length, next: c.next + group.count, floor: group.epoch }
+            },
+            .None => return c,
+        }
+    }
+    c
+}
+
+/// Where the group that starts at offset `next` is, if the log named it as one to go on at from `position`.
+priv fn detour(detours: [GroupStart], position: u64, next: u64) -> Option<u64> {
+    for group in detours { if group.base == next && group.position > position { return .Some(group.position) } }
+    .None
+}
+
+/// Adds the records of one segment from offset `from` to `out`, and returns whether it is full.
+/// Without a `start` the segment's table names one.
+priv fn read_segment<O: ReadOutput>(s: ReadSource, mut v: ReadState, segment: u64, info: ReadSegment, start: Option<ReadStart>, from: u64, max: u64, mut left: u64, mut out: O) -> bool needs { std.sys.Fs } fails { segment_log.ReadError, std.sys.IoError } {
+    let base = info.base
+    let end = info.groups_end
+    let high = info.epoch_high
+
+    let position: u64 = 0
+    let next: u64 = 0
+    let floor: u64 = 0
+    // A read that goes on from the last one is taken for a scan, which wants whole windows.
+    let ahead = s.window
+    let resumed = false
+    if v.held is .Some(h) && h.segment == segment {
+        if from >= h.base && from < h.base + h.count {
+            position = h.position
+            next = h.base
+            floor = h.epoch
+            resumed = true
+            v.went_on = true
+        } else if from == h.base + h.count {
+            position = h.position + h.length
+            next = from
+            floor = h.epoch
+            resumed = true
+            v.went_on = true
+        }
+    }
+    if !resumed {
+        let first = match start {
+            .Some(known) => known,
+            .None => segment_start(s, mut v, segment, info, from, max)?,
+        }
+        position = first.frame.position
+        v.begin = position
+        next = first.frame.base
+        ahead = first_length(first, s.window, left)
+        // No epoch is kept, so the floor is the segment's lowest.
+        floor = info.epoch_low
+    }
+
+    while position < end {
+        if end - position < FRAME_PREFIX || !fill_window(s, mut v, segment, info, position, FRAME_PREFIX, ahead)? {
+            fail segment_log.ReadError.Corrupt { segment: base, position }
+        }
+        ahead = s.window
+        if next < from {
+            let there = skip_groups(v.window.bytes.view_of(), v.window.start, info, from, Cursor { position, next, floor })
+            if there.position != position {
+                position = there.position
+                next = there.next
+                floor = there.floor
+                continue
+            }
+        }
+        let prefix = v.window.at(position, FRAME_PREFIX)
+        if info.closes && close_at(s.log, prefix, next, floor, high) is .Some(epoch) {
+            floor = epoch
+            position += FRAME_PREFIX
+            continue
+        }
+        let found = group_at(prefix, position, next, floor, high, end)
+        match found {
+            .Some(group) => {
+                let after = next + group.count
+                if after > from {
+                    let checked = match v.held {
+                        .Some(h) => h.segment == segment && h.position == position && h.loads == v.window.loads,
+                        .None => false,
+                    }
+                    if !checked {
+                        v.held = Option.None
+                        // The header after it too, if there is one, for `follows`.
+                        let wanted = std.num.min(group.length + FRAME_PREFIX, end - position)
+                        if !fill_window(s, mut v, segment, info, position, wanted, s.window)? && !v.window.holds(segment, position, group.length) {
+                            fail segment_log.ReadError.Corrupt { segment: base, position }
+                        }
+                        if !check_frame(s.log, mut v, position, group.length, next, group.count) {
+                            fail segment_log.ReadError.Corrupt { segment: base, position }
+                        }
+                        v.held = Option.Some(HeldFrame { segment, position, length: group.length, base: next, count: group.count, epoch: group.epoch, loads: v.window.loads })
+                    }
+                    let first = if from > next { from - next } else { 0u64 }
+                    let (stop, full) = fitting(v.marks.view_of(), first, ReadOutput.count(out), max, mut left)
+                    // Before its records go out. A read that goes on finds the same out from the next frame's header, or
+                    // at the segment's end, and then gives nothing.
+                    if full && !checked && !fits_next(v, info, position + group.length, after) && !follows(s, mut v, segment, info, position, group.length, after)? {
+                        fail segment_log.ReadError.Corrupt { segment: base, position: position + group.length }
+                    }
+                    if stop > first {
+                        ReadOutput.take(mut out, v.window.at(position, group.length), v.marks.view_of(), first, stop, next + first, max)
+                    }
+                    if full { return true }
+                }
+                next = after
+                floor = group.epoch
+                position += group.length
+            },
+            .None => {
+                match detour(v.detours.view_of(), position, next) {
+                    .Some(group) => position = group,
+                    .None => fail segment_log.ReadError.Corrupt { segment: base, position },
+                }
+            },
+        }
+    }
+    if next != info.next { fail segment_log.ReadError.Corrupt { segment: base, position } }
+    false
+}
+
+/// Fills `out` with the records from offset `from`: at most `max`, and no more than `max_bytes`
+/// of stream ids, keys and payloads, except that the first record always comes. A failed read
+/// leaves it empty.
+pub fn SealedView.read_into<O: ReadOutput>(mut v: SealedView, from: u64, max: u64, max_bytes: u64, mut out: O) needs { std.sys.Fs } fails { segment_log.ReadError } {
+    ReadOutput.reset(mut out)
+    if max == 0 || from >= v.watermark { return }
+    let (first, last) = overlapping(v.segments.view_of(), from, max)
+    read_segments(v.source, mut v.state, v.segments.view_of()[first..last], first, Option.None, from, max, max_bytes, mut out)?
+}
+
+/// The segments, from the first index and up to the second, that hold any of the `max` offsets from
+/// `from`.
+pub fn overlapping(segments: [ReadSegment], from: u64, max: u64) -> (u64, u64) {
+    let end = end_offset(from, max)
+    let low: u64 = 0
+    let high = segments.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if segments[middle].next <= from { low = middle + 1 } else { high = middle }
+    }
+    let first = low
+    high = segments.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if segments[middle].base < end { low = middle + 1 } else { high = middle }
+    }
+    (first, low)
+}
+
+/// Reads `segments`, which follow one another; the first is segment number `first`. `tail` is
+/// where to start in the last of them when that is the active segment, which has no table.
+///
+/// A read that fails on what an earlier one left goes once more, from the files alone. So a failure
+/// tells how the files are now, and not how they were when an earlier read took more than it needed.
+pub fn read_segments<O: ReadOutput>(s: ReadSource, mut v: ReadState, segments: [ReadSegment], first: u64, tail: Option<ReadStart>, from: u64, max: u64, max_bytes: u64, mut out: O) needs { std.sys.Fs } fails { segment_log.ReadError } {
+    v.leftover = v.window.owner != SEALED_NO_OWNER
+    v.begin = 0
+    v.went_on = false
+    let left = max_bytes
+    try {
+        for i in 0..segments.len() {
+            // A segment with no record has no frame to read.
+            if segments[i].next == segments[i].base { continue }
+            let start: Option<ReadStart> = if i + 1 == segments.len() { tail } else { .None }
+            if read_segment(s, mut v, first + i, segments[i], start, from, max, mut left, mut out)? { return }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            ReadOutput.reset(mut out)
+            fail segment_log.ReadError.Io(std.sys.IoError { kind, path })
+        },
+        segment_log.ReadError.Corrupt { segment, position } => {
+            ReadOutput.reset(mut out)
+            // The next try takes the bytes from the file again, as Rust's reads do.
+            v.window.owner = SEALED_NO_OWNER
+            if !v.leftover && !v.went_on { fail segment_log.ReadError.Corrupt { segment, position } }
+            v.held = Option.None
+            read_segments(s, mut v, segments, first, tail, from, max, max_bytes, mut out)?
+        },
+        segment_log.ReadError.Io(error) => {
+            ReadOutput.reset(mut out)
+            fail segment_log.ReadError.Io(error)
+        },
+        segment_log.ReadError.Closed => {
+            ReadOutput.reset(mut out)
+            fail segment_log.ReadError.Closed
+        },
+    }
+}

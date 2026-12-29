@@ -1,0 +1,457 @@
+/// Files that change under an open log: frames damaged and repaired, files cut short, close frames damaged,
+/// groups that claim too many records, and file reads that fail. A refusal tells how the file is at that
+/// read, and a healthy record is refused only where Rust refuses it.
+namespace segment_log
+
+@derive(Copy)
+priv struct Faults {
+    rng: u64
+    on: bool
+    /// Whether a read may also give fewer bytes than the file has, which a log takes for a file cut short.
+    shorts: bool
+}
+
+/// Now and then a read of a file fails, or gives half of what was asked.
+priv layer FaultyReads(move state: std.sync.Shared<std.sync.Mutex<Faults>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let draw = std.sync.Shared.with_mutex(state) { mut f =>
+            let v = if f.on { draw_below(mut f.rng, 10) } else { 9u64 }
+            if v == 1 && !f.shorts { 9u64 } else { v }
+        }
+        if draw == 0 { fail std.sys.IoError { kind: .TimedOut, path: "x" } }
+        std.sys.Fs.read_at(fd, at, if draw == 1 { len / 2 } else { len }, mut into)?
+    }
+    ..
+}
+
+/// Two hundred reads of a healthy log of 60 records. Returns how many failed as `Io` and as `Corrupt`.
+priv fn faulty_reads(log: SegmentLog, seed: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let rng = seed
+    let batch = ReadBatch.new()
+    let at: u64 = 0
+    let io: u64 = 0
+    let corrupt: u64 = 0
+    for _ in 0..200 {
+        if draw_below(mut rng, 3) == 0 || at >= 60 { at = draw_below(mut rng, 60) }
+        let max = 1 + draw_below(mut rng, 9)
+        match try log.read_into(at, max, std.u64.MAX, mut batch) {
+            .Ok(_) => {
+                assert batch.len() == std.num.min(max, 60 - at)
+                for i in 0..batch.len() { assert reader_same(batch.get(i), live_want(at + i)) }
+                at += batch.len()
+            },
+            .Err(e) => {
+                assert batch.is_empty()
+                if e is .Io(_) { io += 1 } else { corrupt += 1 }
+            },
+        }
+    }
+    (io, corrupt)
+}
+
+priv fn check_faulty(seed: u64, shorts: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OpenError, AppendError, CommitError, ReadError } {
+    let state = std.sync.Shared.new(std.sync.Mutex.new(Faults { rng: seed + 1, on: false, shorts }))
+    defer std.sync.Shared.release_mutex(move state)
+    provide { FaultyReads(state.share()) } {
+        let read = segment_log.engine.ReadLimits { window: [32u64, 100, 300, 65_536][seed % 4], table_budget: [0u64, 100_000][seed % 2] }
+        let core = segment_log.engine.prepare("/log", LIVE_OPTIONS, segment_log.engine.Limits { read }, false)?
+        drive(move core) { log =>
+            live_append(log, 0, 60)?
+            std.sync.Shared.with_mutex(state) { mut f => f.on = true }
+            let (io, corrupt) = faulty_reads(log, seed * 31 + 5)
+            std.sync.Shared.with_mutex(state) { mut f => f.on = false }
+            assert io > 5 && (shorts || corrupt == 0)
+            for from in 0..60u64 { assert log.read(from, 60)?.len() == 60 - from }
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a file read that fails is an IO error, never damage, and leaves nothing behind" (seed: u64) {
+    provide { segment_log.testing.Machine } { check_faulty(seed, false)? }
+}
+
+@timeout(ms: 60_000)
+test "a file read that comes short, or fails, leaves nothing behind" (seed: u64) {
+    provide { segment_log.testing.Machine } { check_faulty(seed, true)? }
+}
+
+// A failed read would only cost another one: a read that is refused over what is left in the window loads it again.
+test "a window holds nothing from the start of a load until its bytes are there" {
+    let w = segment_log.engine.SealedFileWindow.new()
+    let first = w.make_room(3, 100, 8, 8, 1000)
+    w.bytes.push_u64_le(1)
+    assert first.at == 100 && first.len == 8 && !w.holds(3, 100, 8)
+    assert w.filled(3, 100, true) && w.holds(3, 100, 8) && !w.holds(4, 100, 8)
+    let second = w.make_room(3, 104, 8, 8, 1000)
+    assert second.at == 108 && second.len == 4 && !w.holds(3, 100, 1) && !w.holds(3, 104, 1)
+}
+
+/// Reads take virtual time, so that reads started together each have buffers of their own.
+priv layer LateReads: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.tasks.fiber_sleep(100_000)
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// How many of 12 reads of the record at `from`, all at once, fail.
+priv fn failed_together(log: SegmentLog, from: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let failed = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..12 {
+            tasks.push_linear(fork { if (try log.read(from, 1)) is .Err(_) { let _ = failed.fetch_add(1, .AcqRel) } })
+        }
+        std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+    }
+    failed.load(.Acquire)
+}
+
+test "a repaired frame reads at once, whatever buffers took its damaged bytes" {
+    provide { segment_log.testing.Machine, LateReads } {
+        let core = segment_log.engine.prepare("/log", Options { linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits {}, false)?
+        drive(move core) { log =>
+            live_append(log, 0, 60)?
+            let frames = large_frames("/log")?
+            let f = frames[10]
+            large_flip("/log", 0, f.position + 41)?
+            // The second twelve go on from the first and take a whole window, with the damage in it.
+            assert failed_together(log, 0) == 0 && failed_together(log, frames[1].base) == 0
+            large_flip("/log", 0, f.position + 41)?
+            assert failed_together(log, f.base) == 0
+            log.seal()?
+        }
+        let frames = large_frames("/log")?
+        for (from, step) in [(0u64, 1u64), (frames[3].base, 1), (0, 7)] {
+            let reader = LogReader.open("/log")?
+            defer reader.close()
+            large_flip("/log", 0, frames[10].position + 41)?
+            let _ = reader.read(from, step)?
+            let _ = reader.read(from + step, 1)?
+            let bad = Result<Vec<Record>, ReadError>.Err(.Corrupt { segment: 0, position: frames[10].position })
+            assert (try reader.read(frames[10].base, 1)) == bad && (try reader.read(frames[8].base, 60)) == bad
+            let _ = reader.read(frames[9].base, 1)?
+            large_flip("/log", 0, frames[10].position + 41)?
+            assert reader.read(frames[10].base, 1)? == [live_want(frames[10].base)]
+        }
+    }
+}
+
+/// One change to a segment file, and what a log of 60 records in several segments, which has the file open, must then say.
+priv struct OpenDamage {
+    segment: u64
+    /// What to write, and where; or the length to cut the file to.
+    writes: Vec<(u64, Vec<u8>)>
+    cut: Option<u64>
+    /// A read that takes in any record from `first` to `end` fails, and names `position`.
+    first: u64
+    end: u64
+    position: u64
+    /// Whether one that takes in records after them may fail so too, because it goes through the damage.
+    beyond: bool
+}
+
+priv fn damage_do(dir: str, d: OpenDamage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = segment_log.engine.segment_path(dir, d.segment)
+    for (at, bytes) in d.writes { forged_put(path, at, bytes)? }
+    let Option.Some(len) = d.cut else { return }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, len)?
+}
+
+/// Does each damage and undoes it. Between them it reads from every offset, some records and all: each after a read of
+/// another segment, which leaves nothing of the damaged one in memory, and then one after another.
+priv fn damage_check(dir: str, damages: Vec<OpenDamage>, read: (u64, u64) -> Result<Vec<Record>, ReadError>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The first read of a segment builds its table, which looks at every header.
+    let _ = read(0, 60)
+    for d in damages {
+        let path = segment_log.engine.segment_path(dir, d.segment)
+        let whole = std.sys.Fs.read(path)?
+        let far = if d.segment == 0 { 59u64 } else { 0u64 }
+        let _ = read(far, 1)
+        damage_do(dir, d)?
+        for fresh in [true, false] {
+            for max in [1u64, 2, 5, 60] {
+                for from in 0..60u64 {
+                    if fresh || from == 0 { let _ = read(far, 1) }
+                    let end = std.num.min(60, from + max)
+                    match read(from, max) {
+                        .Ok(records) => {
+                            assert (from >= d.end || end <= d.first) && records.len() == end - from
+                            for i in 0..records.len() { assert records[i] == live_want(from + i) }
+                        },
+                        .Err(e) => {
+                            // Past the damaged frame, a frame after it can be the first that is not there.
+                            assert e is .Corrupt { segment, position } && segment == d.segment && (position == d.position || (d.cut is .Some(_) && from > d.first && position > d.position))
+                            assert end > d.first && (d.beyond || from < d.end)
+                        },
+                    }
+                }
+            }
+        }
+        // The same file, which the log has open.
+        forged_put(path, 0, whole)?
+        // Of the repaired file nothing fails.
+        for from in 0..60u64 {
+            let again = read(from, 2)
+            assert again is .Ok(records) && records.len() == std.num.min(2, 60 - from)
+        }
+    }
+}
+
+/// Each segment cut before, within and just before the end of its second and its last frame.
+priv fn cuts(dir: str) -> Vec<OpenDamage> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frames = large_frames(dir)?
+    let all: Vec<OpenDamage> = []
+    for n in 1..frames.len() {
+        let f = frames[n]
+        let last = n + 1 == frames.len() || frames[n + 1].segment != f.segment
+        if frames[n - 1].segment != f.segment || (!last && n > 1 && frames[n - 2].segment == f.segment) { continue }
+        let end = 60u64
+        for i in n..frames.len() { if frames[i].segment != f.segment && end == 60 { end = frames[i].base } }
+        for len in [f.position, f.position + 8, f.position + 33, f.position + f.length - 1] {
+            all.push(OpenDamage { segment: f.segment, writes: [], cut: .Some(len), first: f.base, end, position: f.position, beyond: false })
+        }
+    }
+    all
+}
+
+@timeout(ms: 120_000)
+test "a file cut under an open log still gives every record before the cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for window in [65_536u64, 300, 32] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = root.join("log")?
+            let limits = segment_log.engine.ReadLimits { window }
+            let core = segment_log.engine.prepare(dir, Options { roll_bytes: 1500, linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits { read: limits }, false)?
+            drive(move core) { log =>
+                live_append(log, 0, 60)?
+                damage_check(dir, cuts(dir)?) { from, max => try log.read(from, max) }?
+                log.seal()?
+            }
+            let reader = open_limited(dir, limits)?
+            defer reader.close()
+            damage_check(dir, cuts(dir)?) { from, max => try reader.read(from, max) }?
+        }
+    }
+}
+
+/// The byte at `at` of `file` with all its bits flipped_at.
+priv fn flipped_at(file: [u8], at: u64) -> (u64, Vec<u8>) { (at, [file[at] ^ 255]) }
+
+/// Damaged close frames of the newest segment, one by one and all together, which stop no read of a live log; and with all of them
+/// a damaged group after each, which is refused in its own place.
+priv fn close_damages(dir: str) -> Vec<OpenDamage> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let segment: u64 = 0
+    for base in segment_log.engine.segment_bases(dir)? { segment = std.num.max(segment, base) }
+    let bytes = std.sys.Fs.read(segment_log.engine.segment_path(dir, segment))?
+    let file = bytes.view_of()
+    let all: Vec<OpenDamage> = []
+    let every: Vec<(u64, Vec<u8>)> = []
+    let at = segment_log.codec.HEADER_LEN
+    while at + 32 <= file.len() {
+        if file[at + 8] == segment_log.codec.KIND_CLOSE {
+            // Its length, its CRC, its kind, its epoch and its offset.
+            for i in [0u64, 5, 8, 12, 20, 31] {
+                all.push(OpenDamage { segment, writes: [flipped_at(file, at + i)], cut: .None, first: 60, end: 60, position: at, beyond: false })
+            }
+            every.push(flipped_at(file, at))
+        }
+        at += 8 + std.bytes.load_u32_le(file, at).to_u64()
+    }
+    assert segment > 0 && every.len() >= 3
+    all.push(OpenDamage { segment, writes: every.clone(), cut: .None, first: 60, end: 60, position: 0, beyond: false })
+    for g in large_frames(dir)? {
+        if g.segment != segment || (g.base != 20 && g.base != 30 && g.base != 45) { continue }
+        for i in [0u64, 20, g.length - 1] {
+            let writes = every.clone()
+            writes.push(flipped_at(file, g.position + i))
+            all.push(OpenDamage { segment, writes, cut: .None, first: g.base, end: g.base + g.count, position: g.position, beyond: false })
+        }
+    }
+    all
+}
+
+@timeout(ms: 120_000)
+test "a damaged close frame in the newest segment stops no read of a live log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for window in [65_536u64, 100] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = root.join("log")?
+            let options = Options { roll_bytes: 4000, linger: std.time.Duration { ns: 0 } }
+            let limits = segment_log.engine.Limits { read: segment_log.engine.ReadLimits { window } }
+            for (from, end) in [(0u64, 20u64), (20, 30), (30, 30), (30, 45)] {
+                let core = segment_log.engine.prepare(dir, Options { roll_bytes: if from == 0 { 300 } else { 4000 }, ..options }, limits, false)?
+                drive(move core) { log => live_append(log, from, end)? }
+            }
+            let core = segment_log.engine.prepare(dir, options, limits, false)?
+            drive(move core) { log =>
+                live_append(log, 45, 60)?
+                let damages = close_damages(dir)?
+                damage_check(dir, damages) { from, max => try log.read(from, max) }?
+
+                // Once the segment has rolled, a read walks through its close frames, as Rust's does. It then is
+                // refused there, but not for good: one that starts at a frame after it goes on.
+                let (segment, close) = (damages[0].segment, damages[0].position)
+                forged_put(segment_log.engine.segment_path(dir, segment), damages[0].writes[0].0, damages[0].writes[0].1)?
+                assert log.read(segment, 60 - segment)?.len() == 60 - segment
+                live_append(log, 60, 200)?
+                assert (try log.read(segment, 60 - segment)) == Result<Vec<Record>, ReadError>.Err(.Corrupt { segment, position: close })
+                for from in segment + 1..60u64 {
+                    let _ = log.read(0, 1)?
+                    let alone = try log.read(from, 1)
+                    let _ = log.read(0, 1)?
+                    let _ = try log.read(from - 1, 1)
+                    assert (try log.read(from, 1)) == alone
+                }
+            }
+        }
+    }
+}
+
+/// A group frame in the place of `f`, of its length and epoch, that passes its CRC and holds `count` records from offset `base`.
+priv fn group_like(dir: str, f: LargeFrame, base: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.codec.Error } {
+    let file = std.sys.Fs.read(segment_log.engine.segment_path(dir, f.segment))?
+    let id: [u8; 16] = [0; 16]
+    for i in 0..16u64 { id[i] = file[8 + i] }
+    let rest = Vec.filled(f.length - 40 - 17 * count, 0u8)
+    let entries: Vec<segment_log.codec.Entry> = []
+    for i in 0..count {
+        entries.push(segment_log.codec.Entry { stream: b"p", key: .None, payload: if i + 1 == count { rest.view_of() } else { b"" }, revision: i })
+    }
+    let out = std.bytes.Bytes.new()
+    segment_log.codec.encode_group(segment_log.codec.LogId.new(id), std.bytes.load_u64_le(file.view_of(), f.position + 12), base, 5, entries.view_of(), mut out)?
+    assert out.len() == f.length
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// In the place of each group, one with more records or one less: the refusal names the place where the records do not
+/// fit. And one that starts an offset late, and a header of noise, where the group before it must still read.
+priv fn other_groups(dir: str) -> Vec<OpenDamage> needs { std.sys.Fs } fails { std.sys.IoError, segment_log.codec.Error } {
+    let all: Vec<OpenDamage> = []
+    let frames = large_frames(dir)?
+    for n in 0..frames.len() {
+        let f = frames[n]
+        let end = f.base + f.count
+        let after = f.position + f.length
+        let most = (f.length - 40) / 17
+        for count in [f.count + 1, f.count - 1, most] {
+            if count == 0 || count > most || count == f.count { continue }
+            let bytes = group_like(dir, f, f.base, count)?
+            all.push(OpenDamage { segment: f.segment, writes: [(f.position, bytes.clone())], cut: .None, first: f.base, end, position: after, beyond: true })
+            if n + 1 == frames.len() || frames[n + 1].segment != f.segment { continue }
+            // The file ends after the group that comes next, or before it.
+            let next = frames[n + 1]
+            all.push(OpenDamage { segment: f.segment, writes: [(f.position, bytes.clone())], cut: .Some(next.position + next.length), first: f.base, end, position: after, beyond: true })
+            let limit = if n + 2 == frames.len() { 60u64 } else { frames[n + 2].base }
+            let segment_ends = n + 2 == frames.len() || frames[n + 2].segment != f.segment
+            if segment_ends && f.base + count > limit {
+                all.push(OpenDamage { segment: f.segment, writes: [(f.position, bytes)], cut: .Some(after), first: f.base, end: limit, position: after, beyond: true })
+            }
+        }
+        all.push(OpenDamage { segment: f.segment, writes: [(f.position, group_like(dir, f, f.base + 1, f.count)?)], cut: .None, first: f.base, end, position: f.position, beyond: true })
+        for noise in [0u8, 255] {
+            all.push(OpenDamage { segment: f.segment, writes: [(f.position, Vec.filled(32, noise))], cut: .None, first: f.base, end, position: f.position, beyond: true })
+        }
+    }
+    all
+}
+
+@timeout(ms: 120_000)
+test "no record comes from a group that claims more or fewer than it should, anywhere in a log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for window in [65_536u64, 100] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = root.join("log")?
+            let limits = segment_log.engine.ReadLimits { window }
+            let core = segment_log.engine.prepare(dir, Options { roll_bytes: 1500, linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits { read: limits }, false)?
+            drive(move core) { log =>
+                live_append(log, 0, 60)?
+                damage_check(dir, other_groups(dir)?) { from, max => try log.read(from, max) }?
+                log.seal()?
+            }
+            let reader = open_limited(dir, limits)?
+            defer reader.close()
+            damage_check(dir, other_groups(dir)?) { from, max => try reader.read(from, max) }?
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a read that has all it may take does not look at the frame after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        let core = segment_log.engine.prepare(dir, Options { roll_bytes: 1500, linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits {}, false)?
+        drive(move core) { log =>
+            live_append(log, 0, 60)?
+            for f in large_frames(dir)? {
+                if f.base < 5 || f.base == f.segment { continue }
+                let _ = log.read(if f.segment == 0 { 59u64 } else { 0u64 }, 1)?
+                large_flip(dir, f.segment, f.position + 41)?
+                for count in 1..std.num.min(4, f.base - f.segment + 1) {
+                    let size: u64 = 0
+                    for i in f.base - count..f.base {
+                        let r = live_want(i)
+                        size += r.stream.len() + r.payload.len() + match r.key { .Some(k) => k.len(), .None => 0 }
+                    }
+                    // From just enough room to more than the entries take with their headers.
+                    for room in size..size + 16 * count + 2 {
+                        assert log.read_within(f.base - count, count, room)?.len() == count
+                    }
+                }
+                large_flip(dir, f.segment, f.position + 41)?
+            }
+        }
+    }
+}
+
+/// A header that was damaged when an earlier read took it, and is good again: its length sends the walk to a wrong place,
+/// where the bytes come fresh from the file. Reads the frame before each frame, and then one of those after it.
+priv fn check_repaired_headers(dir: str, read: (u64, u64) -> Result<Vec<Record>, ReadError>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = read(0, 60)
+    let frames = large_frames(dir)?
+    for n in 1..frames.len() - 1 {
+        let f = frames[n]
+        let path = segment_log.engine.segment_path(dir, f.segment)
+        let whole = std.sys.Fs.read(path)?
+        for (byte, bit) in [(0u64, 64u8), (0, 128), (1, 1), (1, 2), (1, 4), (12, 1), (20, 1), (28, 4)] {
+            for m in n..std.num.min(n + 4, frames.len()) {
+                let _ = read(if f.base < 30 { 59u64 } else { 0u64 }, 1)
+                forged_put(path, f.position + byte, [whole[f.position + byte] ^ bit])?
+                let _ = read(frames[n - 1].base, 1)
+                forged_put(path, f.position + byte, [whole[f.position + byte]])?
+                let got = read(frames[m].base, 1)
+                assert got is .Ok(records) && records.len() == 1 && records[0] == live_want(frames[m].base)
+            }
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "a header that is good again leads no read astray" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for window in [65_536u64, 300, 700] {
+            let root = std.r#test.TempDir.with_prefix("segment-log")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = root.join("log")?
+            let limits = segment_log.engine.ReadLimits { window }
+            let core = segment_log.engine.prepare(dir, Options { roll_bytes: 1500, linger: std.time.Duration { ns: 0 } }, segment_log.engine.Limits { read: limits }, false)?
+            drive(move core) { log =>
+                live_append(log, 0, 60)?
+                check_repaired_headers(dir) { from, max => try log.read(from, max) }?
+                log.seal()?
+            }
+            let reader = open_limited(dir, limits)?
+            defer reader.close()
+            check_repaired_headers(dir) { from, max => try reader.read(from, max) }?
+        }
+    }
+}

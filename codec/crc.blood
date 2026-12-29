@@ -1,0 +1,126 @@
+/// CRC-32C by carry-less multiplication, for checking what was read. It gives what
+/// `std.hash.crc32c_from` gives, which is a table: on Apple M1, 20 against 5 GB/s for a large frame.
+///
+/// The bytes are taken as a polynomial over GF(2), first bit highest, cut into 64-bit lanes. Bytes that
+/// lie D bits before others count x^D times as much, so a lane can be moved D bits on: its two halves
+/// are multiplied by x^(D + 31) and x^(D - 1) modulo the CRC polynomial, and added to the lane there.
+/// (One power less than D, because the product of two reflected 32-bit values comes out one bit low.)
+/// Each product has 63 bits, so the low half that `std.u64.clmul` returns is all of it.
+namespace segment_log.codec
+
+/// Powers of x modulo the polynomial, bit-reflected: x^(D + 31) and x^(D - 1).
+@derive(Copy)
+priv struct Shift {
+    low: u64
+    high: u64
+}
+
+const BY_64: Shift = Shift { low: 0x493c7d27, high: 0xdd45aab8 }
+const BY_128: Shift = Shift { low: 0xf20c0dfe, high: 0x3171d430 }
+const BY_192: Shift = Shift { low: 0xba4fc28e, high: 0x3743f7bd }
+const BY_256: Shift = Shift { low: 0x3da6d0cb, high: 0xa2158b34 }
+const BY_512: Shift = Shift { low: 0x740eef02, high: 0x75bba45b }
+const BY_768: Shift = Shift { low: 0xc49f4f67, high: 0x3365346a }
+const BY_1024: Shift = Shift { low: 0x6992cea2, high: 0x7417153f }
+const BY_1280: Shift = Shift { low: 0x1b3d8f29, high: 0x3fc16b86 }
+/// By 0 to 7 bytes. The first is not used.
+const BY_BYTES: [Shift; 8] = [
+    Shift { low: 0, high: 0 },
+    Shift { low: 0xf26b8303, high: 0x01000000 },
+    Shift { low: 0x13a29877, high: 0x00010000 },
+    Shift { low: 0xa541927e, high: 0x00000100 },
+    Shift { low: 0xdd45aab8, high: 0x00000001 },
+    Shift { low: 0x38116fac, high: 0xf26b8303 },
+    Shift { low: 0xef306b19, high: 0x13a29877 },
+    Shift { low: 0x68032cc8, high: 0xa541927e },
+]
+
+/// The lane that is `lane` moved on by the shift's bits. The first 32 bits are the low half.
+@inline(always)
+priv fn moved(lane: u64, by: Shift) -> u64 {
+    std.u64.clmul(lane & 0xffff_ffff, by.low) ^ std.u64.clmul(lane >> 32, by.high)
+}
+
+/// The CRC of the bytes that `lane` stands for: `lane` times x^32, modulo the polynomial (Barrett).
+@inline(always)
+priv fn reduced(lane: u64) -> u32 {
+    let wide = std.u64.clmul(lane & 0xffff_ffff, BY_64.high) ^ (lane >> 32)
+    let quotient = std.u64.clmul(wide & 0xffff_ffff, 0xdea713f1) & 0xffff_ffff
+    ((wide ^ std.u64.clmul(quotient, 0x1_05ec_76f1)) >> 32).to_u32() ^ 0xffff_ffffu32
+}
+
+/// Whether this build multiplies.
+///
+/// Only a macOS build multiplies: there Blood puts the CPU's instruction in line. Linux on arm64 would
+/// call a function for every product, and no Linux build was measured, so others keep the table.
+@inline
+priv fn multiplies() -> bool { std.os.target() is .MacOs }
+
+/// `std.hash.crc32c_from(crc, d)`.
+pub fn crc32c_from(crc: u32, d: [u8]) -> u32 {
+    if multiplies() && d.len() >= 32 { crc32c_lanes((crc ^ 0xffff_ffffu32).to_u64(), d) } else { std.hash.crc32c_from(crc, d) }
+}
+
+/// `crc32c_from` over the four bytes `word` and then `d`.
+pub fn crc32c_word_from(crc: u32, word: u32, d: [u8]) -> u32 {
+    if multiplies() && d.len() >= 32 {
+        // The word lies 64 bits before the first lane's end, so it moves into that lane.
+        crc32c_lanes(std.u64.clmul((crc ^ 0xffff_ffffu32 ^ word).to_u64(), BY_64.high), d)
+    } else {
+        let bytes: [u8; 4] = [(word & 255).to_u8(), ((word >> 8) & 255).to_u8(), ((word >> 16) & 255).to_u8(), (word >> 24).to_u8()]
+        std.hash.crc32c_from(std.hash.crc32c_from(crc, bytes), d)
+    }
+}
+
+/// Twenty lanes at a time while there are two such blocks, or eight for a shorter input, so that no
+/// product waits for the one before it. Then four, then one. `before` is what the bytes before `d` add
+/// to its first lane.
+priv fn crc32c_lanes(before: u64, d: [u8]) -> u32 requires d.len() >= 32 {
+    let n = d.len()
+    let last: [u64; 4] = [0; 4]
+    for i in 0..4u64 { last[i] = std.bytes.load_u64_le(d, 8 * i) }
+    last[0] = last[0] ^ before
+    let at: u64 = 32
+    if n >= 320 {
+        let lanes: [u64; 20] = [0; 20]
+        for i in 0..4u64 { lanes[i] = last[i] }
+        for i in 4..20u64 { lanes[i] = std.bytes.load_u64_le(d, 8 * i) }
+        at = 160
+        while n - at >= 160 {
+            let block = d[at..at + 160]
+            for i in 0..20u64 { lanes[i] = moved(lanes[i], BY_1280) ^ std.bytes.load_u64_le(block, 8 * i) }
+            at += 160
+        }
+        for i in 0..4u64 {
+            last[i] = moved(lanes[i], BY_1024) ^ moved(lanes[i + 4], BY_768) ^ moved(lanes[i + 8], BY_512) ^ moved(lanes[i + 12], BY_256) ^ lanes[i + 16]
+        }
+    } else if n >= 128 {
+        let lanes: [u64; 8] = [0; 8]
+        for i in 0..4u64 { lanes[i] = last[i] }
+        for i in 4..8u64 { lanes[i] = std.bytes.load_u64_le(d, 8 * i) }
+        at = 64
+        while n - at >= 64 {
+            let block = d[at..at + 64]
+            for i in 0..8u64 { lanes[i] = moved(lanes[i], BY_512) ^ std.bytes.load_u64_le(block, 8 * i) }
+            at += 64
+        }
+        for i in 0..4u64 { last[i] = moved(lanes[i], BY_256) ^ lanes[i + 4] }
+    }
+    while n - at >= 32 {
+        let block = d[at..at + 32]
+        for i in 0..4u64 { last[i] = moved(last[i], BY_256) ^ std.bytes.load_u64_le(block, 8 * i) }
+        at += 32
+    }
+    let lane = moved(last[0], BY_192) ^ moved(last[1], BY_128) ^ moved(last[2], BY_64) ^ last[3]
+    while n - at >= 8 {
+        lane = moved(lane, BY_64) ^ std.bytes.load_u64_le(d, at)
+        at += 8
+    }
+    let rest = n - at
+    if rest > 0 {
+        // The last bytes are the high end of the last eight, which reach back into bytes already taken.
+        let taken = 64 - 8 * rest
+        lane = moved(lane, BY_BYTES[rest]) ^ ((std.bytes.load_u64_le(d, n - 8) >> taken) << taken)
+    }
+    reduced(lane)
+}

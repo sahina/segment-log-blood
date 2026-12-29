@@ -1,0 +1,189 @@
+/// The first I/O error of a roll, of the sealer's closing run or of the seal after them. The groups go
+/// on while the sealer works, so the recorded cause says which operation failed.
+namespace segment_log.poison
+
+/// One record in a group and two groups in a segment.
+priv const ROLLING: segment_log.Options = segment_log.Options {
+    group_byte_cap: 60, roll_bytes: 125, queue_capacity: 8, linger: std.time.Duration { ns: 0 }
+}
+
+/// Groups of a run. They make two rolls.
+priv const GROUPS: u64 = 5
+
+priv struct Run {
+    /// The operations up to when the log had stopped.
+    operations: u64
+    /// The operation that was to fail did not come.
+    whole: bool
+    cause: Option<segment_log.Purpose>
+}
+
+/// Queues every submit at once, then seals the log, with one disk operation failing.
+@inline
+priv fn fail_roll(faults: std.sim.SimFsFaults, seed: u64) -> Run needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, segment_log.OpenError, segment_log.AppendError, std.tasks.Cancelled } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(faults)
+    let run = Run { operations: 0, whole: true, cause: .None }
+    let ok: u64 = 0
+    segment_log.SegmentLog.scoped("/log", ROLLING) { log =>
+        let inbox = segment_log.Completions.new()
+        defer inbox.close()
+        for i in 0..GROUPS {
+            let submit = if i == 1 { segment_log.testing.keyed("s", i, "p$i") } else { segment_log.testing.single("s", i, "p$i") }
+            log.append_to(move submit, inbox, i)?
+        }
+        let done: Vec<segment_log.Completion> = []
+        while inbox.wait(mut done)? > 0 {}
+        // Before the seal: a caller that has its answer can read the cause.
+        let known = log.poison_cause()
+        let sealed = try log.seal()
+        // The writer and the sealer have stopped.
+        run.operations = edges()?
+        let cause = log.poison_cause()
+        if known is .Some(_) { assert cause == known }
+        assert sealed.is_ok() == (cause is .None)
+        assert !(cause is .Some(.Corrupt { .. }))
+        let refused = try { log.append(segment_log.testing.single("s", 9, "x"))?.release(); false } catch { segment_log.AppendError.Poisoned => cause is .Some(_), segment_log.AppendError.Sealed => cause is .None, _ => false }
+        assert refused
+
+        let words: Vec<str> = Vec.filled(GROUPS, "")
+        for d in done {
+            words[d.token] = match d.result {
+                .Ok(_) => "ok",
+                .Err(e) => match e { .Indeterminate => "indeterminate", .Poisoned => "poisoned", _ => "other" },
+            }
+        }
+        while ok < GROUPS && words[ok] == "ok" { ok += 1 }
+        assert ok == GROUPS || known is .Some(_)
+        assert log.watermark() == ok
+        if cause is .Some(.Io { purpose, kind }) {
+            assert kind == .Other { code: 5 }
+            run.whole = false
+            run.cause = .Some(purpose)
+            // Only the group that was being written is in doubt. A roll or a closing run fails before
+            // a group is written, so all that wait then are `Poisoned`.
+            let first = if purpose is .Group { "indeterminate" } else { "poisoned" }
+            if purpose is .Group { assert ok < GROUPS }
+            if purpose is .Seal { assert ok == GROUPS }
+            for i in ok..GROUPS { assert words[i] == (if i == ok { first } else { "poisoned" }) }
+        }
+        // What is durable can still be read.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let read = try log.read(0, 100)
+        assert read is .Ok(records) && records.len() == ok
+    }?
+    // Nothing is tried again, and nothing more is written.
+    assert run.whole || edges()? == run.operations
+    let before = segment_log.testing.survey("/log")?
+    if run.cause is .Some(.Group) {} else { assert before.payloads.len() == ok }
+    // The log is one that open recovers, now and after a power cut.
+    assert before.wrong is .None
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let after = segment_log.testing.survey("/log")?
+    assert after.wrong is .None && after.payloads.len() >= ok
+    for i in 0..ok { assert after.payloads[i] == "p$i" }
+    run
+}
+
+/// How often each cause came up when every operation of one kind failed in turn.
+@inline
+priv fn fail_each(meta: bool, seed: u64) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, segment_log.OpenError, segment_log.AppendError, std.tasks.Cancelled } {
+    let rolls: u64 = 0
+    let groups: u64 = 0
+    let seals: u64 = 0
+    for n in 1..100u64 {
+        let faults = std.sim.SimFsFaults { eio_at: if meta { 0 } else { n }, space: 0, meta_eio_at: if meta { n } else { 0 } }
+        // The first operations are those of `open`.
+        let run = try { fail_roll(faults, seed)? } catch { segment_log.OpenError.Io(_) => continue, _ => ? }
+        if run.whole { return (rolls, groups, seals) }
+        match run.cause {
+            .Some(.Roll) => { rolls += 1 },
+            .Some(.Group) => { groups += 1 },
+            .Some(.Seal) => { seals += 1 },
+            _ => { assert false },
+        }
+    }
+    assert false
+    (0, 0, 0)
+}
+
+// Two rolls, each with the write and flush of a header, the flush of the directory, and four writes and
+// two flushes of a closing run; a write and a flush for each group; and three writes and a flush of the
+// seal.
+priv const ROLL_OPERATIONS: u64 = 18
+priv const OPERATIONS: u64 = ROLL_OPERATIONS + 2 * GROUPS + 4
+
+test "a failed write or flush of a roll, a closing run or the seal poisons the log" {
+    // Here every run has one schedule, so each operation fails once. The submits are queued together, so
+    // the writer can write more groups before the sealer has failed.
+    provide { segment_log.testing.Machine } {
+        assert fail_each(false, 0)? == (ROLL_OPERATIONS, 2 * GROUPS, 4)
+    }
+}
+
+test "a failure while the writer and the sealer are both at work poisons the log" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        // Each run has a schedule of its own, so an operation can fail twice and another not at all.
+        let (rolls, groups, seals) = fail_each(false, seed)?
+        assert rolls + groups + seals == OPERATIONS && rolls >= 9 && groups >= GROUPS && seals == 4
+    }
+}
+
+test "a roll that cannot create the next segment poisons the log" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let (rolls, groups, seals) = fail_each(true, seed)?
+        assert rolls >= 2 && groups == 0 && seals == 0
+    }
+}
+
+test "a failed closing run is met before the next group" {
+    provide { segment_log.testing.Machine } {
+        // Runs in which the first closing run failed.
+        let met: u64 = 0
+        for n in 1..=OPERATIONS {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+            let acked: u64 = 0
+            let purpose: Option<segment_log.Purpose> = .None
+            try {
+                segment_log.SegmentLog.scoped("/log", ROLLING) { log =>
+                    // Each append waits for its answer, so the sealer is done before the next one is queued.
+                    for i in 0..4u64 {
+                        let ok = try { let _ = log.append(segment_log.testing.single("s", i, "p$i"))?.wait()?; true } catch { _ => false }
+                        if !ok { break }
+                        acked += 1
+                    }
+                    if log.poison_cause() is .Some(.Io { purpose: p, kind: _ }) { purpose = .Some(p) }
+                }?
+            } catch { segment_log.OpenError.Io(_) => continue, _ => ? }
+            if purpose is .Some(.Roll) {
+                // 2: the next segment could not be made. 3: the closing run failed beside the group that
+                // needed the roll, and the next group was refused.
+                assert acked == 2 || acked == 3
+                if acked == 3 { met += 1 }
+            }
+        }
+        // Four writes and two flushes.
+        assert met == 6
+    }
+}
+
+test "a log whose closing run failed gets no close frame" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        for n in 1..=OPERATIONS + 4 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+            try {
+                segment_log.SegmentLog.scoped("/log", ROLLING) { log =>
+                    let inbox = segment_log.Completions.new()
+                    defer inbox.close()
+                    for i in 0..GROUPS { log.append_to(segment_log.testing.single("s", i, "p$i"), inbox, i)? }
+                    let done: Vec<segment_log.Completion> = []
+                    while inbox.wait(mut done)? > 0 {}
+                }?
+            } catch { segment_log.OpenError.Io(_) => continue, segment_log.AppendError.Poisoned => {}, _ => ? }
+            // It refuses a close frame behind a missing closing run.
+            assert segment_log.testing.survey("/log")?.wrong is .None
+        }
+    }
+}

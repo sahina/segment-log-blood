@@ -1,0 +1,172 @@
+/// Opens an existing log again and again, as a writer and as a reader of a sealed log (rust:
+/// segment-log-core/examples/sealed_probe.rs `open`). Only the open is timed, and the p50 is the nearest rank; the Rust probe
+/// (compare/rust) does the same. After each one the log's first
+/// and last record, the last one's stream head and, for a writer, a retry of the first keyed record are
+/// checked.
+///
+///     open DIR RUNS [seal|reader]
+///
+/// A log that is not sealed is timed for a writer only. With `seal` it is then sealed, for good, and timed
+/// for a reader too. A sealed log is timed for both, and with `reader` for a reader only, which is all
+/// that the Rust probe's `open-reader` does. The page cache is warm: run it twice.
+namespace segment_log_bench.open
+
+priv struct Facts {
+    watermark: u64
+    first: segment_log.Record
+    last: segment_log.Record
+}
+
+/// How many of the checks fail.
+priv fn check_writer(log: segment_log.SegmentLog, facts: Facts, sealed: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { segment_log.ReadError } {
+    let wrong: u64 = 0
+    if log.watermark() != facts.watermark { wrong += 1 }
+    if log.read(0, 1)? != [facts.first.clone()] { wrong += 1 }
+    if log.read(facts.watermark - 1, 1)? != [facts.last.clone()] { wrong += 1 }
+    if log.stream_head(facts.last.stream) != Option.Some(segment_log.StreamHead { offset: facts.last.offset, revision: facts.last.revision }) { wrong += 1 }
+    if !sealed && facts.first.key is .Some(_) {
+        // Its key is in the oldest segment.
+        let retry = segment_log.NewRecord { stream: facts.first.stream.clone(), expected: .Empty, key: facts.first.key.clone(), payload: facts.first.payload.clone() }
+        let answer = try { Option.Some(log.append(segment_log.Submit { records: [retry] })?.wait()?) } catch { _ => .None }
+        if !(answer is .Some(c) && c.deduplicated && c.records[0].offset == 0) { wrong += 1 }
+    }
+    wrong
+}
+
+priv fn check_reader(mut reader: segment_log.LogReader, facts: Facts) -> u64 needs { std.sys.Fs } fails { segment_log.ReadError } {
+    let wrong: u64 = 0
+    if reader.watermark() != facts.watermark { wrong += 1 }
+    if reader.read(0, 1)? != [facts.first.clone()] { wrong += 1 }
+    if reader.read(facts.watermark - 1, 1)? != [facts.last.clone()] { wrong += 1 }
+    if reader.stream_head(facts.last.stream) != Option.Some(segment_log.StreamHead { offset: facts.last.offset, revision: facts.last.revision }) { wrong += 1 }
+    wrong
+}
+
+priv fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 3) }
+
+/// Prints one line and returns whether every check held.
+priv fn report(who: str, mut times: Vec<u64>, facts: Facts, segments: u64, errors: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    times.sort()
+    let n = times.len()
+    std.sys.Stdio.write_out("$who runs=$n segments=$segments records=${facts.watermark} p50_ms=${ms(times[(n + 1) / 2 - 1])} min_ms=${ms(times[0])} max_ms=${ms(times[n - 1])} correctness_errors=$errors\n")?
+    errors == 0
+}
+
+priv fn segment_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for entry in std.sys.Fs.list(dir)? { if entry.name.ends_with(".seg") { n += 1 } }
+    n
+}
+
+priv fn is_sealed(dir: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { segment_log.OpenError } {
+    match move try segment_log.LogReader.open(dir) {
+        .Ok(reader) => { reader.close(); true },
+        .Err(e) => if e is .NotSealed { false } else { fail e },
+    }
+}
+
+/// Nothing for an empty log.
+priv fn first_and_last(log: segment_log.SegmentLog) -> Vec<segment_log.Record> needs { std.sys.Fs } fails { segment_log.ReadError } {
+    let mark = log.watermark()
+    if mark == 0 { return [] }
+    let both = log.read(0, 1)?
+    both.append_move(log.read(mark - 1, 1)?)
+    both
+}
+
+/// `run` for a reader only: nothing opens a writer first.
+priv fn run_reader(dir: str, runs: u64) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { segment_log.OpenError, segment_log.ReadError, std.sys.IoError } {
+    let first = segment_log.LogReader.open(dir)?
+    let mark = first.watermark()
+    let ends = try {
+        let both = first.read(0, 1)?
+        both.append_move(first.read(mark - 1, 1)?)
+        both
+    }
+    first.close()
+    let both = ends?
+    if both.len() != 2 {
+        std.sys.Stdio.eprintln("$dir has no record")
+        return false
+    }
+    let facts = Facts { watermark: mark, first: both[0].clone(), last: both[1].clone() }
+    let times: Vec<u64> = []
+    let errors: u64 = 0
+    for _ in 0..runs {
+        let began = std.sys.Clock.now()
+        let reader = segment_log.LogReader.open(dir)?
+        times.push(std.sys.Clock.now() - began)
+        let wrong = try check_reader(mut reader, facts)
+        reader.close()
+        errors += wrong?
+    }
+    report("reader_open", mut times, facts, segment_count(dir)?, errors)?
+}
+
+priv fn run(dir: str, runs: u64, seals: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } fails { segment_log.OpenError, segment_log.ReadError, segment_log.SealError, std.sys.IoError } {
+    // An open would create a missing log.
+    if segment_count(dir)? == 0 {
+        std.sys.Stdio.eprintln("$dir has no log")
+        return false
+    }
+    let sealed = is_sealed(dir)?
+    let owner = segment_log.SegmentLog.open(dir, segment_log.Options {})?
+    let mark = owner.log.watermark()
+    let ends = try first_and_last(owner.log)
+    owner.close()
+    let both = ends?
+    if both.len() != 2 {
+        std.sys.Stdio.eprintln("$dir has no record")
+        return false
+    }
+    let facts = Facts { watermark: mark, first: both[0].clone(), last: both[1].clone() }
+
+    let times: Vec<u64> = []
+    let errors: u64 = 0
+    for _ in 0..runs {
+        let began = std.sys.Clock.now()
+        let one = segment_log.SegmentLog.open(dir, segment_log.Options {})?
+        times.push(std.sys.Clock.now() - began)
+        let wrong = try check_writer(one.log, facts, sealed)
+        one.close()
+        errors += wrong?
+    }
+    let good = report(if sealed { "writer_open_of_sealed" } else { "writer_open" }, mut times, facts, segment_count(dir)?, errors)?
+    if !sealed && !seals { return good }
+    if !sealed {
+        let last = segment_log.SegmentLog.open(dir, segment_log.Options {})?
+        let done = try last.log.seal()
+        last.close()
+        done?
+    }
+    times.clear()
+    errors = 0
+    for _ in 0..runs {
+        let began = std.sys.Clock.now()
+        let reader = segment_log.LogReader.open(dir)?
+        times.push(std.sys.Clock.now() - began)
+        let wrong = try check_reader(mut reader, facts)
+        reader.close()
+        errors += wrong?
+    }
+    report("reader_open", mut times, facts, segment_count(dir)?, errors)? && good
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    let args = std.os.args()
+    let runs: u64 = if args.len() > 1 { (try std.num.parse_u64(args[1])).ok() ?? 0 } else { 0 }
+    let seals = args.len() == 3 && args[2] == "seal"
+    let reads = args.len() == 3 && args[2] == "reader"
+    if runs == 0 || args.len() > 3 || (args.len() == 3 && !seals && !reads) {
+        std.sys.Stdio.eprintln("usage: open DIR RUNS [seal|reader]")
+        return 2
+    }
+    try {
+        let good = if reads { run_reader(args[0], runs)? } else { run(args[0], runs, seals)? }
+        if good { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$kind $path"); 1 },
+        segment_log.OpenError.Io(e) => { std.sys.Stdio.eprintln("${e.kind} ${e.path}"); 1 },
+        _ => { std.sys.Stdio.eprintln("the log in ${args[0]} cannot be opened, read or sealed"); 1 },
+    }
+}

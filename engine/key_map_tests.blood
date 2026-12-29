@@ -1,0 +1,70 @@
+namespace segment_log.engine
+
+priv fn small_map() -> KeyMap { KeyMap.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn place(record: u64) -> KeyPlace { KeyPlace { position: 7, record: record.to_u32() } }
+
+priv fn number_key(i: u64) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    key.push_u32_le(i.to_u32())
+    key.into_vec()
+}
+
+test "a key gives its newest place, and no prefix or join of keys does" {
+    let m = small_map()
+    let long: Vec<u8> = Vec.filled(256, 0)
+    m.insert(b"a", place(0))
+    m.insert(b"ab", place(1))
+    m.insert(b"abc", place(2))
+    m.insert(long, place(3))
+    m.insert(b"a", place(4))
+    assert m.len() == 4
+    assert m.get(b"a") == Option.Some(place(4)) && m.get(b"ab") == Option.Some(place(1))
+    assert m.get(b"abc") == Option.Some(place(2)) && m.get(long) == Option.Some(place(3))
+    assert m.get(b"") is .None && m.get(b"b") is .None && m.get(b"aab") is .None
+    assert m.get(long.view_of()[0..255]) is .None
+    // The index has each key once, in the order of their first insert.
+    let hash = KeyHash { log: segment_log.codec.LogId.new([3; 16]), mask: std.u64.MAX }
+    let entries = m.index_entries(hash)
+    assert entries.len() == 4
+    assert entries[0] == segment_log.codec.KeyEntry { hash: hash.of(b"a"), position: 7, record: 4 }
+    assert entries[3] == segment_log.codec.KeyEntry { hash: hash.of(long), position: 7, record: 3 }
+}
+
+test "keys that share a hash stay apart in the map" {
+    let m = small_map()
+    let top = std.u64.MAX
+    insert_hashed(mut m, top, b"x", place(0))
+    insert_hashed(mut m, top, b"y", place(1))
+    insert_hashed(mut m, top, b"z", place(2))
+    // Its own slot is the one that `y` took.
+    insert_hashed(mut m, top - (7 << 32), b"w", place(3))
+    insert_hashed(mut m, top, b"y", place(4))
+    assert m.len() == 4
+    assert place_of(m, top, b"x") == Option.Some(place(0)) && place_of(m, top, b"y") == Option.Some(place(4))
+    assert place_of(m, top, b"z") == Option.Some(place(2)) && place_of(m, top - (7 << 32), b"w") == Option.Some(place(3))
+    assert place_of(m, top, b"v") is .None
+    for i in 0..100u64 { insert_hashed(mut m, top, number_key(i), place(i)) }
+    for i in 0..100u64 { assert place_of(m, top, number_key(i)) == Option.Some(place(i)) }
+    assert place_of(m, top, b"y") == Option.Some(place(4)) && place_of(m, top, b"v") is .None
+}
+
+test "an insert moves a small part of a big map, and a roll sizes the next map for as many keys" {
+    let m = small_map()
+    let grew: u64 = 0
+    for i in 0..40_000u64 {
+        let before: Vec<u64> = []
+        for table in m.tables { before.push(table.len()) }
+        m.insert(number_key(i), place(i))
+        for t in 0..TABLES {
+            if m.tables[t].len() == before[t] { continue }
+            grew += 1
+            assert i < 10_000 || m.used[t] <= i / 32
+        }
+    }
+    assert m.len() == 40_000 && grew > TABLES
+    for i in 0..40_000u64 { assert m.get(number_key(i)) == Option.Some(place(i)) }
+    assert m.get(number_key(40_000)) is .None
+    let next = m.sized_like()
+    assert next.len() == 0 && next.capacity() >= 40_000 && next.get(number_key(1)) is .None
+}

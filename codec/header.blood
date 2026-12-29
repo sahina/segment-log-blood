@@ -1,0 +1,63 @@
+// The 64-byte segment header.
+namespace segment_log.codec
+
+priv const HEADER_CRC_AT: u64 = 60
+/// The bytes `S G L G`.
+priv const MAGIC: u32 = 0x474c4753
+
+@derive(Copy)
+pub struct Header {
+    pub version: u16
+    pub log_id: [u8; 16]
+    pub base_offset: u64
+    pub epoch: u64
+}
+
+/// Appends the 64 header bytes to `out`.
+pub fn encode_header(header: Header, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.reserve(HEADER_LEN)
+    out.push_u32_le(MAGIC)
+    out.push_u16_le(header.version)
+    out.push_u16_le(HEADER_LEN.to_u16())
+    out.push_bytes(header.log_id)
+    out.push_u64_le(header.base_offset)
+    out.push_u64_le(header.epoch)
+    out.resize(start + HEADER_CRC_AT, 0)
+    let crc = std.hash.crc32c(out.view_range(start, start + HEADER_CRC_AT))
+    out.push_u32_le(crc)
+}
+
+/// Decodes a header of a version this build reads. `bytes` is the header alone: fewer than 64
+/// bytes are `Incomplete`. An intact header of another version fails `Version`.
+pub fn decode_header(bytes: [u8]) -> Header fails { Error } {
+    if bytes.len() < HEADER_LEN { fail .Incomplete }
+    if bytes.len() != HEADER_LEN { fail .Length }
+    if std.bytes.load_u32_le(bytes, 0) != MAGIC { fail .Kind }
+    if std.bytes.load_u16_le(bytes, 6).to_u64() != HEADER_LEN { fail .Kind }
+    if !all_zero(bytes[40..HEADER_CRC_AT]) { fail .Reserved }
+    if std.hash.crc32c(bytes[0..HEADER_CRC_AT]) != std.bytes.load_u32_le(bytes, HEADER_CRC_AT) {
+        fail .Crc
+    }
+    let version = std.bytes.load_u16_le(bytes, 4)
+    if version < MIN_FORMAT_VERSION || version > FORMAT_VERSION {
+        fail .Version(version)
+    }
+    let log_id: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        log_id[i] = bytes[8 + i]
+    }
+    Header {
+        version,
+        log_id,
+        base_offset: std.bytes.load_u64_le(bytes, 24),
+        epoch: std.bytes.load_u64_le(bytes, 32),
+    }
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0 { return false }
+    }
+    true
+}

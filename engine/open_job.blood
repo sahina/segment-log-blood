@@ -1,0 +1,135 @@
+/// The reads that an open makes of each of many segments, cut into jobs that threads can run. A job only
+/// reads and checks. Whoever takes the answers decides, segment by segment, oldest first, so that an open
+/// says the same whatever ran its jobs.
+///
+/// With one job at a time, which is the only way on a simulated machine, an open makes its reads in a fixed
+/// order and none after one that failed. Jobs on several threads can still read when one of them has failed,
+/// as Rust's do (rust: engine/keys.rs, `SealedKeys::load_all`). Each running job has a file open. What a job
+/// left because the process had no descriptor for it is read again when the others have closed theirs.
+namespace segment_log.engine
+
+@derive(Copy)
+pub enum JobKind {
+    /// Each segment's header. Only `base` of a segment is known yet.
+    Headers
+    /// What the locator and the footer of each say. Again only `base` is known.
+    Looks(segment_log.codec.LogId)
+    /// Each one's key filter.
+    Keys(segment_log.codec.LogId)
+}
+
+/// It owns what it names, so that a thread can take it.
+pub struct OpenJob {
+    dir: str
+    kind: JobKind
+    /// Oldest first.
+    segments: Vec<SealedSummary>
+    /// How long the footers of its looks may be together.
+    room: u64
+    /// Whether it takes one look however long the footer is, so that an open gets on.
+    leads: bool
+}
+
+/// One entry for each segment, in the list of the job's kind, up to the first that failed. Looks may also
+/// stop early, before a footer that has no room.
+pub struct OpenAnswer {
+    pub headers: Vec<segment_log.codec.Header>
+    pub looks: Vec<Look>
+    pub keys: Vec<SealedKeys>
+    pub failure: Option<segment_log.OpenError>
+}
+
+priv fn OpenAnswer.new() -> OpenAnswer { OpenAnswer { headers: [], looks: [], keys: [], failure: .None } }
+
+/// The fewest segments that are worth a thread: starting one takes about as long as reading them.
+priv fn least(kind: JobKind) -> u64 {
+    match kind { .Headers => 16, .Looks(_) => 8, .Keys(_) => 4 }
+}
+
+/// The footers that an open reads ahead are at most this long together, or one footer longer. The jobs share it.
+pub const LOOK_BYTES: u64 = 4 << 20
+
+pub fn OpenJob.run(j: OpenJob) -> OpenAnswer needs { std.sys.Fs } {
+    let answer = OpenAnswer.new()
+    match try run_into(j, mut answer) {
+        .Ok(_) => {},
+        .Err(e) => answer.failure = .Some(move e),
+    }
+    answer
+}
+
+priv fn run_into(j: OpenJob, mut answer: OpenAnswer) needs { std.sys.Fs } fails { segment_log.OpenError } {
+    let buffer = std.bytes.Bytes.new()
+    let room = j.room
+    try {
+        for s in j.segments {
+            let path = segment_path(j.dir, s.base)
+            match j.kind {
+                .Headers => answer.headers.push(read_header(path, s.base)?),
+                .Looks(log) => {
+                    let any_length = j.leads && answer.looks.len() == 0
+                    let .Some(one) = look(path, s.base, log, if any_length { std.u64.MAX } else { room })? else { return }
+                    room -= std.num.min(room, one.footer.len())
+                    answer.looks.push(move one)
+                },
+                .Keys(log) => answer.keys.push(load_keys(path, log, s, mut buffer)?),
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail segment_log.OpenError.Io(std.sys.IoError { kind, path }),
+        _ => ?,
+    }
+}
+
+/// Every job on the caller's thread, for `read_segments_of`.
+pub fn run_here(move jobs: Vec<OpenJob>) -> Vec<OpenAnswer> needs { std.sys.Fs } {
+    let answers: Vec<OpenAnswer> = []
+    for job in jobs { answers.push(job.run()) }
+    answers
+}
+
+priv fn add(mut all: OpenAnswer, move part: OpenAnswer) {
+    let OpenAnswer { headers, looks, keys, failure } = move part
+    all.headers.append_move(move headers)
+    all.looks.append_move(move looks)
+    all.keys.append_move(move keys)
+    all.failure = move failure
+}
+
+/// Whether an open file was one too many for the process (EMFILE) or for the machine (ENFILE).
+priv fn no_descriptor(e: segment_log.OpenError) -> bool { e is .Io(io) && io.kind is .Other { code } && (code == 24 || code == 23) }
+
+/// Reads `segments` as one job, or as up to `width` that `work` runs. `work` gives the jobs' answers in the
+/// jobs' order. The failure that stays is the one that a single job would have met. Of the looks there may
+/// be fewer, one at least.
+pub fn read_segments_of(dir: str, kind: JobKind, segments: [SealedSummary], width: u64, work: (move Vec<OpenJob>) -> Vec<OpenAnswer>) -> OpenAnswer needs { std.sys.Fs } {
+    let each = std.num.max((segments.len() + width - 1) / width, least(kind))
+    if width == 1 || segments.len() <= each { return OpenJob { dir: dir.clone(), kind, segments: std.slice.to_vec(segments), room: LOOK_BYTES, leads: true }.run() }
+    let room = LOOK_BYTES / ((segments.len() + each - 1) / each)
+    let jobs: Vec<OpenJob> = []
+    let at: u64 = 0
+    while at < segments.len() {
+        let end = std.num.min(at + each, segments.len())
+        jobs.push(OpenJob { dir: dir.clone(), kind, segments: std.slice.to_vec(segments[at..end]), room, leads: at == 0 })
+        at = end
+    }
+    let all = OpenAnswer.new()
+    let asked: u64 = 0
+    // Every job has ended here.
+    for part in move work(move jobs) {
+        let end = std.num.min(asked + each, segments.len())
+        let done = asked + part.headers.len() + part.looks.len() + part.keys.len()
+        let ran_out = part.failure is .Some(e) && no_descriptor(e)
+        let leads = asked == 0 && done == 0
+        add(mut all, move part)
+        if ran_out {
+            all.failure = .None
+            add(mut all, OpenJob { dir: dir.clone(), kind, segments: std.slice.to_vec(segments[done..end]), room, leads }.run())
+        }
+        if all.failure is .Some(_) { break }
+        asked = end
+        // The looks after one that stopped early do not follow it.
+        if kind is .Looks(_) && all.looks.len() < asked { break }
+    }
+    all
+}

@@ -1,0 +1,524 @@
+/// Handles from `SegmentLog.share`: what they can do on threads of their own, and what is left of them
+/// once the log is closed. The first half runs on the VM, the second on real threads.
+namespace segment_log
+
+/// What each call through `log` says, for a submit and a read that an open log would take.
+priv fn every_call(log: SegmentLog) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let batch = ReadBatch.new()
+    let into = try log.read_into(0, 10, std.u64.MAX, mut batch)
+    let inbox = Completions.new()
+    defer inbox.close()
+    let to = append_word(try log.append_to(segment_log.testing.single("new", 0, "x"), inbox, 0))
+    [
+        says(log, [plain("new", "x")]),
+        if inbox.in_flight() == 0 { to } else { "in flight" },
+        seal_word(log),
+        if into.is_err() && !batch.is_empty() { "left a batch" } else { into_word(into) },
+        read_word(try log.read(0, 10)),
+        read_word(try log.read_within(0, 10, 100)),
+    ]
+}
+
+priv fn append_word(got: Result<(), AppendError>) -> str {
+    match got {
+        .Ok(_) => "taken",
+        .Err(.Sealed) => "sealed",
+        .Err(.Poisoned) => "poisoned",
+        .Err(_) => "other",
+    }
+}
+
+priv fn into_word(got: Result<(), ReadError>) -> str {
+    match got { .Ok(_) => "read", .Err(.Closed) => "Closed", .Err(_) => "other" }
+}
+
+priv fn closed_words() -> Vec<str> { ["sealed", "sealed", "closed", "Closed", "Closed", "Closed"] }
+
+priv fn drop_handle(move kept: Option<SegmentLog>) needs { std.sys.Fs } {
+    match move kept { .Some(log) => log.release(), .None => {} }
+}
+
+@timeout(ms: 60_000)
+test "a handle that outlives the log fails every call as closed, and holds no file and no lock" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let files = std.sync.Shared.new_mutex(Descriptors {})
+        defer std.sync.Shared.release_mutex(move files)
+        provide { CountedFs(files.share()) } {
+            for seal_first in [false, true] {
+                let _ = std.sim.Disk.run(.Reset)?
+                let _ = descriptors(files)
+                let kept: Option<SegmentLog> = .None
+                defer drop_handle(move kept)
+                let sent: Option<Pending> = .None
+                defer match move sent { .Some(p) => p.release(), .None => {} }
+                SegmentLog.scoped("/log", Options { roll_bytes: 1, linger: std.time.Duration { ns: 0 } }) { log =>
+                    drop_handle(std.mem.replace(mut kept, Option.Some(log.share())))
+                    assert append_keyed(log, 0, 12)
+                    // Files of rolled segments are open for reads.
+                    if kept is .Some(mine) { assert read_on(mine, 0) }
+                    if seal_first { log.seal()? } else {
+                        let last = Option.Some(log.append(segment_log.testing.single("late", 0, "x"))?)
+                        std.mem.swap(mut sent, mut last)
+                        match move last { .Some(p) => p.release(), .None => {} }
+                    }
+                    assert descriptors(files).open >= segment_log.engine.READ_HANDLES
+                }?
+                assert descriptors(files).open == 0
+                assert kept is .Some(_)
+                if kept is .Some(old) {
+                    assert every_call(old) == closed_words()
+                    // Refused on its own account, before anyone asks whether the log is open.
+                    assert says(old, []) == "empty submit"
+                    assert old.poison_cause() is .None
+                    assert old.stream_head(b"s") == Option.Some(StreamHead { revision: 11, offset: 11 })
+                    let count: u64 = if seal_first { 12 } else { 13 }
+                    assert old.watermark() == count
+                    // The answer from before the close is still there.
+                    match move std.mem.replace(mut sent, Option.None) {
+                        .Some(p) => {
+                            let answer = try p.wait()
+                            assert !seal_first && appended(answer, [position(12, 0)])
+                        },
+                        .None => { assert seal_first },
+                    }
+                    assert descriptors(files).most == 0
+                    // The directory can be opened at once, and the old handle has no part in the new log.
+                    SegmentLog.scoped("/log", NOW) { log =>
+                        assert log.watermark() == count
+                        if !seal_first { assert appended(send(log, [plain("again", "y")])?, [position(13, 0)]) }
+                        assert every_call(old) == closed_words()
+                        assert old.watermark() == count
+                    }?
+                    assert descriptors(files).open == 0
+                }
+            }
+        }
+    }
+}
+
+test "a handle to a poisoned log that was closed says poisoned, and its reads say closed" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let kept: Option<SegmentLog> = .None
+            defer drop_handle(move kept)
+            SegmentLog.scoped("/log", NOW) { log =>
+                drop_handle(std.mem.replace(mut kept, Option.Some(log.share())))
+                segment_log.testing.hold(gate, "sync", ".seg")
+                let p = log.append(Submit { records: [plain("a", "1")] })?
+                let held = segment_log.testing.await_held(gate)
+                segment_log.testing.release_failed(gate)
+                assert answer_word(try p.wait()) == "indeterminate" && held
+            }?
+            assert kept is .Some(_)
+            if kept is .Some(old) {
+                assert every_call(old) == ["poisoned", "poisoned", "poisoned", "Closed", "Closed", "Closed"]
+                assert old.poison_cause() is .Some(_)
+            }
+            SegmentLog.scoped("/log", NOW) { log => assert log.poison_cause() is .None }?
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "a close waits for a read under way, and lets no other one in" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        let gate = segment_log.testing.new_gate()
+        defer std.sync.Shared.release_mutex(move gate)
+        provide { segment_log.testing.GateFs(gate.share()) } {
+            let handles = std.sync.Channel.new<SegmentLog>(0)
+            defer std.sync.Channel.close_drain(move handles) { move log => log.release() }
+            let over = std.sync.Atomic.new(false)
+            scope {
+                let reader = fork {
+                    match move try handles.recv() {
+                        .Ok(log) => {
+                            let word = read_word(try log.read(0, 10))
+                            let after = every_call(log)
+                            log.release()
+                            (word, after == closed_words())
+                        },
+                        .Err(_) => ("no handle", false),
+                    }
+                }
+                let other = fork {
+                    match move try handles.recv() {
+                        .Ok(log) => {
+                            assert segment_log.testing.await_held(gate)
+                            // By now the body has ended, and the writer has nothing left to do.
+                            std.sys.Clock.sleep(std.time.millis(50))
+                            let waits = !over.load(.Acquire)
+                            let refused = every_call(log) == closed_words()
+                            // The writer's file is closed, but the lock is not free before the read ends.
+                            let locked = (try segment_log.engine.take_lock("/log"))
+                            let held = match move locked { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); false }, .Err(e) => e is .Locked }
+                            segment_log.testing.release(gate)
+                            log.release()
+                            waits && refused && held
+                        },
+                        .Err(_) => false,
+                    }
+                }
+                let ran = try SegmentLog.scoped("/log", NOW) { log =>
+                    let done = try { appended(send(log, [plain("a", "1")])?, [position(0, 0)]) } catch { _ => false }
+                    segment_log.testing.hold(gate, "read", ".seg")
+                    for _ in 0..2 {
+                        match move handles.send(log.share()) { .Ok(_) => {}, .Err(.Closed(back)) => back.release(), .Err(.Full(back)) => back.release() }
+                    }
+                    done && segment_log.testing.await_held(gate)
+                }
+                over.store(true, .Release)
+                let (word, after) = std.tasks.Task.join_ok(move reader)
+                let refused = std.tasks.Task.join_ok(move other)
+                assert ran is .Ok(true)
+                assert word == " 0" && after && refused
+            }
+        }
+    }
+}
+
+/// What a caller saw that appends, reads and looks through its handle until the log is closed.
+priv struct RacerSaw {
+    acked: u64
+    /// Reads that gave records.
+    reads: u64
+    /// The first answer that a racing call must not give, or "".
+    wrong: str
+}
+
+/// `stream` is the caller's own, so its revisions are too.
+priv fn until_closed(log: SegmentLog, stream: str) -> RacerSaw needs { std.sys.Fs, std.sys.Clock } {
+    let seen = RacerSaw { acked: 0, reads: 0, wrong: "" }
+    let batch = ReadBatch.new()
+    let reads_end = false
+    loop {
+        match try log.append(segment_log.testing.single(stream, seen.acked, "x")) {
+            .Ok(p) => {
+                // An accepted submit is committed, however close the close is.
+                let answer = try p.wait()
+                if answer.is_err() { seen.wrong = answer_word(answer); break }
+                seen.acked += 1
+            },
+            .Err(e) => {
+                if !(e is .Sealed) { seen.wrong = "append: $e"; break }
+                if reads_end { break }
+                // A read of what is in memory takes no virtual time, so the VM would never go on.
+                std.sys.Clock.sleep(std.time.nanos(1000))
+            },
+        }
+        let mark = log.watermark()
+        match try log.read_into(if mark > 3 { mark - 3 } else { 0 }, 4, std.u64.MAX, mut batch) {
+            .Ok(_) => {
+                if reads_end { seen.wrong = "a read after a closed one"; break }
+                if mark > 0 && batch.is_empty() { seen.wrong = "nothing below the watermark"; break }
+                seen.reads += 1
+            },
+            .Err(.Closed) => { reads_end = true },
+            .Err(e) => { seen.wrong = "read: $e"; break },
+        }
+    }
+    seen
+}
+
+priv const RACERS: u64 = 3
+
+test "a call that races the end of the log gives its result or the closed error" (seed: u64) {
+    provide { segment_log.testing.SlowMachine } {
+        let files = std.sync.Shared.new_mutex(Descriptors {})
+        defer std.sync.Shared.release_mutex(move files)
+        provide { CountedFs(files.share()) } {
+            let handles = std.sync.Channel.new<SegmentLog>(0)
+            defer std.sync.Channel.close_drain(move handles) { move log => log.release() }
+            let acked = std.sync.Atomic.new(0u64)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+                for r in 0..RACERS {
+                    tasks.push_linear(fork {
+                        match move try handles.recv() {
+                            .Ok(log) => {
+                                let seen = until_closed(log, "r$r")
+                                let _ = acked.fetch_add(seen.acked, .AcqRel)
+                                let sealed = seal_word(log)
+                                log.release()
+                                seen.wrong == "" && sealed == "closed"
+                            },
+                            .Err(_) => false,
+                        }
+                    })
+                }
+                let ran = try SegmentLog.scoped("/log", Options { roll_bytes: 300, linger: std.time.Duration { ns: 0 } }) { log =>
+                    for _ in 0..RACERS {
+                        match move handles.send(log.share()) { .Ok(_) => {}, .Err(.Closed(back)) => back.release(), .Err(.Full(back)) => back.release() }
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: (seed % 40 * 250_000).to_i64() })
+                }
+                let open = descriptors(files).open
+                let good = true
+                std.Vec.drain_with(move tasks) { move t: std.tasks.Task<bool, std.tasks.NoError> => if !std.tasks.Task.join_ok(move t) { good = false } }
+                assert ran.is_ok() && open == 0 && good
+            }
+            let found = segment_log.testing.survey("/log")?
+            assert found.wrong is .None && !found.pending && found.payloads.len() == acked.load(.Acquire)
+        }
+    }
+}
+
+// From here on, real threads. Their entries cannot reach a layer with state, so no `MemFs` and no
+// `CountedFs`: the files are real.
+
+/// Real files without the flushes, which take milliseconds each. It has no state, so threads can use it.
+layer UnflushedFs: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {}
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    ..
+}
+
+@timeout(ms: 120_000)
+test "threads append and read through handles of their own" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let owner = SegmentLog.open(dir.join("log")?, Options { roll_bytes: 4000 })?
+        let threads = Vec.new_linear<std.sys.Thread<bool>>()
+        let started: u64 = 0
+        for caller in 0..64u64 {
+            let spawned = std.sys.Thread.spawn((owner.log.share(), caller)) { move seat =>
+                let (log, caller) = move seat
+                let good = true
+                for i in 0..10u64 {
+                    let at = try { Option.Some(log.append(segment_log.testing.keyed("c$caller", i, "$caller-$i"))?.wait()?.records[0]) } catch { _ => .None }
+                    let back = try { log.read(if at is .Some(p) { p.offset } else { 0 }, 1)? } catch { _ => [] }
+                    let same = back.len() == 1 && back[0].payload == segment_log.testing.bytes("$caller-$i") && back[0].revision == i
+                    if !same || log.stream_head(segment_log.testing.bytes("c$caller")) is .None { good = false }
+                }
+                log.release()
+                good
+            }
+            match move spawned {
+                .Ok(t) => { threads.push_linear(move t); started += 1 },
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                    let (log, _) = move arg
+                    log.release()
+                },
+            }
+        }
+        let good: u64 = 0
+        std.Vec.drain_with(move threads) { move t: std.sys.Thread<bool> => if std.sys.Thread.join(move t) { good += 1 } }
+        let mark = owner.log.watermark()
+        owner.close()
+        assert started == 64 && good == 64 && mark == 640
+    }
+}
+
+/// A closed log's old handles, one for each thread, and the signal that it is closed.
+priv struct Late {
+    log: SegmentLog
+    closed: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn Late.leave(move late: Late) needs { std.sys.Fs } {
+    let Late { log, closed } = move late
+    log.release()
+    std.sync.Shared.release_with(move closed) { move f: std.sync.WaitFlag => std.sync.WaitFlag.close(move f) }
+}
+
+@timeout(ms: 60_000)
+test "after a close the lock is free at once, and handles on other threads say closed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let closed = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release_with(move closed) { move f: std.sync.WaitFlag => std.sync.WaitFlag.close(move f) }
+        let owner = SegmentLog.open(path, Options { roll_bytes: 1 })?
+        let ready = append_keyed(owner.log, 0, 4) && read_on(owner.log, 0)
+        let threads = Vec.new_linear<std.sys.Thread<bool>>()
+        for _ in 0..8u64 {
+            let spawned = std.sys.Thread.spawn(Late { log: owner.log.share(), closed: closed.share() }) { move late =>
+                std.sync.Shared.with(late.closed) { f => segment_log.engine.await_flag(f) }
+                let good = every_call(late.log) == closed_words() && late.log.watermark() == 5
+                late.leave()
+                good
+            }
+            match move spawned {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                    arg.leave()
+                },
+            }
+        }
+        let sent: Option<Pending> = try { .Some(owner.log.append(segment_log.testing.single("late", 0, "x"))?) } catch { _ => .None }
+        owner.close()
+        // The threads still hold their handles.
+        let next = try SegmentLog.open(path, Options {})
+        std.sync.Shared.with(closed) { f => f.notify_all() }
+        let good: u64 = 0
+        std.Vec.drain_with(move threads) { move t: std.sys.Thread<bool> => if std.sys.Thread.join(move t) { good += 1 } }
+        let answer = match move sent { .Some(p) => answer_word(try p.wait()), .None => "refused" }
+        let mark: u64 = match move next {
+            .Ok(o) => {
+                let m = o.log.watermark()
+                o.close()
+                m
+            },
+            .Err(_) => 0,
+        }
+        assert ready && good == 8 && answer == "at 4" && mark == 5
+    }
+}
+
+priv fn seal_on_thread(move log: SegmentLog) -> Option<std.sys.Thread<str>> needs { std.sys.Fs, std.sys.Threads } {
+    let spawned = std.sys.Thread.spawn(move log) { move log =>
+        let word = seal_word(log)
+        log.release()
+        word
+    }
+    match move spawned {
+        .Ok(t) => .Some(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            arg.release()
+            .None
+        },
+    }
+}
+
+@timeout(ms: 120_000)
+test "calls on threads that race a close give their result or the closed error" {
+    provide { std.sys.Host, UnflushedFs, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let reads: u64 = 0
+        let acked: u64 = 0
+        for round in 0..500u64 {
+            let path = dir.join("log$round")?
+            let owner = SegmentLog.open(path, Options { roll_bytes: 300, linger: std.time.Duration { ns: 0 } })?
+            let threads = Vec.new_linear<std.sys.Thread<RacerSaw>>()
+            for r in 0..RACERS {
+                let spawned = std.sys.Thread.spawn((owner.log.share(), r)) { move seat =>
+                    let (log, r) = move seat
+                    let seen = until_closed(log, "r$r")
+                    log.release()
+                    seen
+                }
+                match move spawned {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                        let (log, _) = move arg
+                        log.release()
+                    },
+                }
+            }
+            // One round in two seals at the same time as the close.
+            let sealer = if round % 2 == 0 { Option<std.sys.Thread<str>>.None } else { seal_on_thread(owner.log.share()) }
+            spin_for(round * 7)
+            owner.close()
+            let started = threads.len_linear()
+            let mine: u64 = 0
+            let wrong = ""
+            std.Vec.drain_with(move threads) { move t: std.sys.Thread<RacerSaw> =>
+                let seen = std.sys.Thread.join(move t)
+                mine += seen.acked
+                reads += seen.reads
+                if seen.wrong != "" { wrong = seen.wrong.clone() }
+            }
+            let sealed = match move sealer { .Some(t) => std.sys.Thread.join(move t), .None => "closed" }
+            assert started == RACERS && wrong == "" && (sealed == "sealed" || sealed == "closed")
+            let found = segment_log.testing.survey(path)?
+            assert found.wrong is .None && !found.pending && found.payloads.len() == mine
+            // A seal says what the disk holds.
+            assert (found.segments.len() > 0 && found.segments[found.segments.len() - 1].sealed) == (sealed == "sealed")
+            acked += mine
+        }
+        assert reads > 0 && acked > 0
+    }
+}
+
+@timeout(ms: 120_000)
+test "1,000 cycles of open, share and close leak no descriptor, with every old handle alive" {
+    provide { std.sys.Host, UnflushedFs, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("log")?
+        let old = Vec.new_linear<SegmentLog>()
+        defer std.Vec.drain_with(move old) { move log: SegmentLog => log.release() }
+        let before = std.sys.Fs.list("/dev/fd")?.len()
+        let good: u64 = 0
+        for i in 0..1000u64 {
+            // The same directory: each open needs the lock that the close before it gave back.
+            let owner = SegmentLog.open(path, Options { roll_bytes: 3000, linger: std.time.Duration { ns: 0 } })?
+            let mine = owner.log.share()
+            let done = try { let _ = mine.append(segment_log.testing.single("s", i, "p$i"))?.wait()?; mine.read(0, 2)?.len() == std.num.min(i + 1, 2) } catch { _ => false }
+            owner.close()
+            if done && (try mine.read(0, 1)) is .Err(.Closed) { good += 1 }
+            old.push_linear(move mine)
+        }
+        assert good == 1000
+        // Other tests of this process open files too. One leak in each cycle would be a thousand.
+        assert std.sys.Fs.list("/dev/fd")?.len() < before + 300
+    }
+}
+
+@timeout(ms: 30_000)
+test "a close ends the owner's own log, whatever its log field holds by then" {
+    provide { std.sys.Host, UnflushedFs, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = [dir.join("one")?, dir.join("two")?]
+        let one = SegmentLog.open(paths[0], NOW)?
+        match move try SegmentLog.open(paths[1], NOW) {
+            .Ok(two) => {
+                std.mem.swap(mut one.log, mut two.log)
+                one.close()
+                // `two.log` is a handle to the first log.
+                let first = says(two.log, [plain("a", "x")])
+                two.close()
+                assert first == "sealed"
+            },
+            .Err(_) => { one.close(); assert false },
+        }
+        for path in paths {
+            let locked = try segment_log.engine.take_lock(path)
+            let free = match move locked { .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true }, .Err(_) => false }
+            assert free
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "pool tasks append and read through handles of their own" {
+    provide { std.sys.Host, UnflushedFs, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let owner = SegmentLog.open(dir.join("log")?, NOW)?
+        let log: view SegmentLog = owner.log
+        let good: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for t in 0..8u64 {
+                tasks.push_linear(fork {
+                    // A `fork` cannot capture an owned handle, so the task makes its own.
+                    let own = log.share()
+                    let kept = append_and_read(own, "t$t")
+                    own.release()
+                    kept
+                })
+            }
+            std.Vec.drain_with(move tasks) { move t: std.tasks.Task<bool, std.tasks.NoError> => if std.tasks.Task.join_ok(move t) { good += 1 } }
+        }
+        let mark = owner.log.watermark()
+        owner.close()
+        assert good == 8 && mark == 8
+    }
+}
+
+/// Appends one record to `stream` and reads it back.
+priv fn append_and_read(log: SegmentLog, stream: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let at = try { Option.Some(log.append(segment_log.testing.keyed(stream, 0, stream))?.wait()?.records[0].offset) } catch { _ => .None }
+    let .Some(offset) = at else { return false }
+    match try log.read(offset, 1) { .Ok(back) => back.len() == 1 && back[0].payload == segment_log.testing.bytes(stream), .Err(_) => false }
+}

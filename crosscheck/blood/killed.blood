@@ -1,0 +1,106 @@
+/// The writer that `crosscheck/kill.py` kills:
+///
+///     killed DIR ROLL_BYTES BATCHES FIRST...
+///
+/// Opens the log, which recovers it, then runs one caller for each FIRST. Caller L submits its
+/// batches FIRST, FIRST+1 and so on, BATCHES of them, each after the answer to the one before. Batch
+/// B holds 1 + (L + B) % 3 keyed records on stream `caller-L`. With no FIRST it only opens and closes.
+///
+/// Prints `open W`, the watermark, and then `a L B DEDUPLICATED OFFSET:REVISION...` for each answer,
+/// each line with one write. Exit 0, 1 if a submit failed, 2 if the log did not open.
+namespace segment_log_tools.killed
+
+priv fn say(line: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out("$line\n")).is_ok()
+}
+
+priv fn records_in(lane: u64, batch: u64) -> u64 { 1 + (lane + batch) % 3 }
+
+/// Its key, `L-B-I`, repeated up to a length of its own.
+priv fn payload_of(lane: u64, batch: u64, i: u64) -> Vec<u8> {
+    let len = 20 + (lane * 7 + batch * 13 + i) % 200
+    let out: Vec<u8> = []
+    let unit = std.bytes.of_str("$lane-$batch-$i|")
+    while out.len() < len { out.push(unit[out.len() % unit.len()]) }
+    out
+}
+
+priv fn submit_of(lane: u64, batch: u64, revision: u64) -> segment_log.Submit {
+    let records: Vec<segment_log.NewRecord> = []
+    for i in 0..records_in(lane, batch) {
+        let at = revision + i
+        records.push(segment_log.NewRecord {
+            stream: std.bytes.of_str("caller-$lane")
+            expected: if at == 0 { .Empty } else { .At(at - 1) }
+            key: .Some(std.bytes.of_str("$lane-$batch-$i"))
+            payload: payload_of(lane, batch, i)
+        })
+    }
+    segment_log.Submit { records: move records }
+}
+
+priv fn call(log: segment_log.SegmentLog, submit: segment_log.Submit) -> Result<segment_log.Committed, str> needs { std.sys.Clock } {
+    match move try log.append(submit.clone()) {
+        .Err(e) => .Err("$e"),
+        .Ok(pending) => match move try pending.wait() {
+            .Ok(c) => .Ok(c),
+            .Err(e) => .Err("$e"),
+        },
+    }
+}
+
+priv fn caller(log: segment_log.SegmentLog, lane: u64, first: u64, batches: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let revision: u64 = 0
+    for b in 0..first { revision += records_in(lane, b) }
+    for batch in first..first + batches {
+        match call(log, submit_of(lane, batch, revision)) {
+            .Ok(c) => {
+                let line = "a $lane $batch ${c.deduplicated}"
+                for p in c.records { line.push(" ${p.offset}:${p.revision}") }
+                if !say(line) { return false }
+            },
+            .Err(why) => {
+                let _ = say("e $lane $batch $why")
+                return false
+            },
+        }
+        revision += records_in(lane, batch)
+    }
+    true
+}
+
+priv fn run(dir: str, roll_bytes: u64, batches: u64, firsts: [u64]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.tasks.Tasks } fails { segment_log.OpenError } {
+    let owner = segment_log.SegmentLog.open(dir, segment_log.Options { roll_bytes })?
+    let log: view segment_log.SegmentLog = owner.log
+    let good = say("open ${log.watermark()}")
+    scope {
+        let forked = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for lane in 0..firsts.len() {
+            let first = firsts[lane]
+            forked.push_linear(fork { caller(log, lane, first, batches) })
+        }
+        std.Vec.drain_with(move forked) { move t: std.tasks.Task<bool, std.tasks.NoError> =>
+            let ok = std.tasks.Task.join_ok(move t)
+            good = good && ok
+        }
+    }
+    owner.close()
+    if good { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    let args = std.os.args()
+    let numbers: Vec<u64> = []
+    for i in 1..args.len() {
+        if (try std.num.parse_u64(args[i])).ok() is .Some(n) { numbers.push(n) }
+    }
+    if args.len() < 3 || numbers.len() != args.len() - 1 {
+        std.sys.Stdio.eprintln("usage: killed DIR ROLL_BYTES BATCHES FIRST...")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        try { run(args[0], numbers[0], numbers[1], numbers.view_of()[2..])? } catch {
+            e => { std.sys.Stdio.eprintln("error: $e"); 2 },
+        }
+    }
+}

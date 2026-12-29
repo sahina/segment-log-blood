@@ -1,0 +1,159 @@
+/// Random reads over many segments with frames past the read window and near the group limit, from
+/// the open log and from `LogReader`, and a sealed log under readers that may only read (rust:
+/// acceptance/seeded.rs, summary_open.rs, seal/reader.rs, tests/real_storage.rs).
+namespace segment_log
+
+priv const MIB: u64 = 1_048_576
+
+/// Record `i`: a payload of `len` bytes, all the same, on stream `s<i>`, keyed when `i` is even.
+priv fn sized(i: u64, len: u64) -> Record {
+    Record {
+        offset: i
+        stream: segment_log.testing.bytes("s$i")
+        revision: 0
+        key: if i % 2 == 0 { .Some(segment_log.testing.bytes("k$i")) } else { .None }
+        payload: Vec.filled(len, (i % 251).to_u8())
+    }
+}
+
+priv fn to_new(r: Record) -> NewRecord { NewRecord { stream: r.stream.clone(), expected: .Empty, key: r.key.clone(), payload: r.payload.clone() } }
+
+@overflow(wrap)
+priv fn draw_below(mut x: u64, n: u64) -> u64 {
+    x = x * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (x >> 33) % n
+}
+
+/// Whether one read gave just the records that the two limits allow.
+priv fn read_fits(batch: ReadBatch, all: Vec<Record>, from: u64, max: u64, max_bytes: u64) -> bool {
+    if batch.len() != reader_expected_count(all, from, max, max_bytes) { return false }
+    for i in 0..batch.len() { if !reader_same(batch.get(i), all[from + i]) { return false } }
+    true
+}
+
+/// A thousand reads of `log`, or of the sealed log in `dir` when `log` is none.
+priv fn random_reads(mut reader: LogReader, all: Vec<Record>, seed: u64, rounds: u64) -> u64 needs { std.sys.Fs } fails { ReadError } {
+    let x = seed
+    let batch = ReadBatch.new()
+    let wrong: u64 = 0
+    for _ in 0..rounds {
+        let from = draw_below(mut x, all.len() + 2)
+        let max = [0u64, 1, 2, 5, std.u64.MAX][draw_below(mut x, 5)]
+        let max_bytes = [0u64, 1, 700, 70_000, 200_000, std.u64.MAX][draw_below(mut x, 6)]
+        reader.read_into(from, max, max_bytes, mut batch)?
+        if !read_fits(batch, all, from, max, max_bytes) { wrong += 1 }
+    }
+    wrong
+}
+
+priv fn live_random_reads(log: SegmentLog, all: Vec<Record>, seed: u64, rounds: u64) -> u64 needs { std.sys.Fs } fails { ReadError } {
+    let x = seed
+    let batch = ReadBatch.new()
+    let wrong: u64 = 0
+    for _ in 0..rounds {
+        let from = draw_below(mut x, all.len() + 2)
+        let max = [0u64, 1, 2, 5, std.u64.MAX][draw_below(mut x, 5)]
+        let max_bytes = [0u64, 1, 700, 70_000, 200_000, std.u64.MAX][draw_below(mut x, 6)]
+        log.read_into(from, max, max_bytes, mut batch)?
+        if !read_fits(batch, all, from, max, max_bytes) { wrong += 1 }
+    }
+    wrong
+}
+
+// READ-SEALED.random, READ-WALK.big, READER.ro, HISTORY.files
+@timeout(ms: 300_000)
+test "random reads over frames past the window and near the group limit match what was appended" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("segment-log")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir = root.join("log")?
+        // More segments than a reader keeps files open for, one record at almost the 8 MiB group limit and many
+        // small groups, so that one segment's walk takes several windows.
+        let lengths: Vec<u64> = [10, 70_000, 0, 8 * MIB - 1024, 200_000, 100]
+        for i in 0..40u64 { lengths.push(if i % 8 == 0 { 66_000 } else { 100 + i }) }
+        for i in 0..12u64 { lengths.push(20_000 + i) }
+        let all: Vec<Record> = []
+        for i in 0..lengths.len() { all.push(sized(i, lengths[i])) }
+        let options = Options { roll_bytes: 30_000, group_byte_cap: 8 * MIB, pending_byte_budget: 64 * MIB, linger: std.time.Duration { ns: 0 } }
+        let owner = SegmentLog.open(dir.clone(), move options)?
+        let appended_all = true
+        for r in all {
+            if (try send(owner.log, [to_new(r)])).is_err() { appended_all = false }
+        }
+        let live = try live_random_reads(owner.log, all, 1, 400)
+        let sealed = try owner.log.seal()
+        owner.close()
+        assert appended_all
+        assert "$live ${sealed.is_ok()}" == "${Result<u64, ReadError>.Ok(0)} true"
+        assert segment_log.engine.segment_bases(dir)?.len() > segment_log.engine.READ_HANDLES
+
+        // Two readers at once, shared between threads.
+        scope {
+            let one = fork { reads_of(dir, all, 2) }
+            let two = fork { reads_of(dir, all, 3) }
+            assert std.tasks.Task.join_ok(move one)
+            assert std.tasks.Task.join_ok(move two)
+        }
+    }
+}
+
+/// Whether a `LogReader` of `dir` with two tables' budget gives the appended records.
+priv fn reads_of(dir: str, all: Vec<Record>, seed: u64) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let limits = segment_log.engine.ReadLimits { window: 65_536, table_budget: 300 }
+    match try open_limited(dir, limits) {
+        .Ok(reader) => {
+            let wrong = try random_reads(mut reader, all, seed, 400)
+            let whole = try reader.read(0, std.u64.MAX)
+            reader.close()
+            wrong == Result<u64, ReadError>.Ok(0) && whole == Result<Vec<Record>, ReadError>.Ok(all.clone())
+        },
+        .Err(_) => false,
+    }
+}
+
+// HISTORY.files: reopening to write, and READER.recover
+test "a log of many segments reopens to write, and after a recovery and a seal LogReader reads it all" {
+    provide { segment_log.testing.Machine } {
+        let options = Options { roll_bytes: 1, linger: std.time.Duration { ns: 0 } }
+        SegmentLog.scoped("/log", options.clone()) { log =>
+            for i in 0..24u64 { let _ = send(log, [plain("s$i", "$i")])? }
+        }?
+        // A torn group at the end of the newest segment.
+        let bases = segment_log.engine.segment_bases("/log")?
+        let newest = std.path.join("/log", segment_log.testing.name_of(bases[bases.len() - 1]))
+        let size = std.sys.Fs.read(newest)?.len()
+        let fd: std.os.Fd = std.sys.Fs.open(newest, .ReadWrite)?
+        let torn = try std.sys.Fs.write_at(fd, size, [9u8, 0, 0, 0, 1, 2, 3, 4, 2])
+        std.sys.Fs.close_quiet(move fd)
+        let _ = torn?
+        match try LogReader.open("/log") {
+            .Ok(early) => { early.close(); assert false },
+            .Err(e) => assert e is .NotSealed,
+        }
+
+        SegmentLog.scoped("/log", options.clone()) { log =>
+            assert log.watermark() == 24 && log.read(0, 100)?.len() == 24
+            assert appended(send(log, [plain("t", "24")])?, [position(24, 0)])
+            log.seal()?
+        }?
+        assert segment_log.engine.segment_bases("/log")?.len() == 25
+        // A reader changes nothing and takes no lock.
+        let probe = std.sync.Shared.new_mutex(segment_log.testing.Probe.new())
+        defer std.sync.Shared.release_mutex(move probe)
+        let got = provide { segment_log.testing.ProbedFs(probe.share()) } {
+            let reader = LogReader.open("/log")?
+            let got = try reader.read(0, 100)
+            reader.close()
+            got
+        }
+        let touched = std.sync.Shared.with_mutex(probe) { mut p =>
+            let n: u64 = 0
+            for c in p.calls { if c.changes || c.op == "lock" { n += 1 } }
+            n
+        }
+        assert touched == 0
+        let back = got?
+        assert back.len() == 25
+        for i in 0..25u64 { assert back[i].payload == segment_log.testing.bytes("$i") }
+    }
+}

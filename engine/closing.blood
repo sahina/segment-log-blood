@@ -1,0 +1,67 @@
+/// The frames that end a segment (rust: engine/closing.rs). `writer.blood` writes and flushes a
+/// sealed log's, `sealer.blood` a rolled segment's.
+namespace segment_log.engine
+
+/// A stream's last record in the active segment, or in the group being gathered.
+@derive(Copy, Eq, Show)
+pub struct Tail {
+    pub revision: u64
+    pub offset: u64
+    /// The file position of the frame that holds the record.
+    pub position: u64
+}
+
+/// The end of a rolled segment.
+pub struct RollRun {
+    /// The key filter, then the key index.
+    pub key_frames: std.bytes.Bytes
+    pub filter_len: u64
+    pub footer: std.bytes.Bytes
+    pub locator: std.bytes.Bytes
+}
+
+/// The closing run of the segment that starts at offset `base` and rolled at `next`. `filter_at` is
+/// the file position where it will be written. Sorts `keys`.
+pub fn roll_run(log: segment_log.codec.LogId, base: u64, epoch: u64, next: u64, filter_at: u64, tails: std.SecureMap<Vec<u8>, Tail>, mut keys: [segment_log.codec.KeyEntry]) -> RollRun {
+    let key_frames = std.bytes.Bytes.new()
+    let encoded = try segment_log.codec.encode_key_frames(log, base, epoch, next, filter_at, mut keys, mut key_frames)
+    // `fits` keeps a segment's keys within the key index.
+    assert encoded.is_ok()
+    let locator = std.bytes.Bytes.new()
+    segment_log.codec.encode_locator(log, epoch, next, filter_at + key_frames.len(), mut locator)
+    RollRun { filter_len: encoded.ok() ?? 0, key_frames: move key_frames, footer: footer(log, epoch, next, .Some(filter_at), tails), locator: move locator }
+}
+
+/// The end of a sealed log's last segment: footer, seal frame, locator. No key frames, because a
+/// sealed log never checks a key again. `next` is the next unused offset; `footer_at` is the file
+/// position where the footer will be written.
+pub fn seal_run(log: segment_log.codec.LogId, epoch: u64, next: u64, footer_at: u64, tails: std.SecureMap<Vec<u8>, Tail>) -> Vec<std.bytes.Bytes> {
+    let seal = std.bytes.Bytes.new()
+    segment_log.codec.encode_seal(log, epoch, next, mut seal)
+    let locator = std.bytes.Bytes.new()
+    segment_log.codec.encode_locator(log, epoch, next, footer_at, mut locator)
+    [footer(log, epoch, next, .None, tails), move seal, move locator]
+}
+
+/// The footer names each stream's last record, sorted by the stream id's bytes.
+priv fn footer(log: segment_log.codec.LogId, epoch: u64, next: u64, key_filter_position: Option<u64>, tails: std.SecureMap<Vec<u8>, Tail>) -> std.bytes.Bytes {
+    let streams = tails.keys_view()
+    let last = tails.values_view()
+    let order: Vec<u64> = Vec.with_capacity(streams.len())
+    for i in 0..streams.len() { order.push(i) }
+    order.sort_unstable_by { a, b => std.slice.cmp(streams[a].view_of(), streams[b].view_of()) }
+    let sorted: Vec<segment_log.codec.StreamTail> = Vec.with_capacity(order.len())
+    for i in order {
+        sorted.push(segment_log.codec.StreamTail {
+            stream: streams[i]
+            last_revision: last[i].revision
+            last_offset: last[i].offset
+            last_position: last[i].position
+        })
+    }
+    let out = std.bytes.Bytes.new()
+    let encoded = try segment_log.codec.encode_footer(log, epoch, next, key_filter_position, sorted, mut out)
+    // `fits` keeps a segment's streams within the footer.
+    assert encoded.is_ok()
+    out
+}

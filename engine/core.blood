@@ -1,0 +1,110 @@
+/// The state that a log's callers and its writer share.
+///
+/// Everything here is reached through one `Shared<Core>`. The writer owns the `Machine` that it
+/// takes out of `machine`; callers never touch a file.
+namespace segment_log.engine
+
+pub struct Core {
+    pub options: segment_log.Options
+    pub limits: Limits
+    /// What reads and key lookups share, and the log's directory.
+    pub source: ReadSource
+    /// Buffers of finished reads, for the next ones.
+    pub readers: std.sync.Mutex<Vec<ReadState>>
+    /// Every read of a caller goes through it. `close` shuts it before it closes the files.
+    pub reads: ReadGate
+    pub sealer: Sealer
+    pub builder: Builder
+    /// Bounded by `queue_capacity`. Closing it is the one point where admission ends: every
+    /// accepted request is ahead of the close, and none is behind it.
+    pub queue: std.sync.Channel<Request>
+    /// Charged bytes of accepted, unanswered requests.
+    pub used: std.sync.Atomic<u64>
+    /// Why the queue is closed: `RUNNING`, `CLOSING` or `SEALING`.
+    pub stop: std.sync.Atomic<u32>
+    /// Set after `cause`, so that `append` needs no lock.
+    pub poisoned: std.sync.Atomic<bool>
+    pub cause: std.sync.Mutex<Option<segment_log.PoisonCause>>
+    pub published: std.sync.Mutex<Published>
+    pub machine: std.sync.Mutex<Option<Machine>>
+    /// Held until the writer sealed the log, or until the log is closed.
+    pub lock: std.sync.Mutex<Option<std.os.Fd>>
+    pub started: std.sync.WaitFlag
+    pub ended: std.sync.WaitFlag
+    /// Whether the writer adds each group to `samples`. Only the benchmark asks for it.
+    pub traced: bool
+    pub samples: std.sync.Mutex<Vec<GroupSample>>
+}
+
+/// Limits that only tests lower.
+@derive(Copy)
+pub struct Limits {
+    /// The largest body of a segment's footer.
+    pub footer_body: u64 = segment_log.codec.FRAME_BODY_LIMIT
+    /// The most keyed records in a segment.
+    pub keyed_records: u64 = segment_log.codec.KEYED_RECORD_LIMIT
+    pub read: ReadLimits = ReadLimits {}
+    /// The bits of a key's hash that count. Fewer make keys share hashes.
+    pub key_hash_mask: u64 = std.u64.MAX
+    pub log_filter: FilterBuild = .Background
+}
+
+@derive(Copy)
+pub struct GroupSample {
+    pub submits: u64
+    pub flush_ns: u64
+}
+
+pub const RUNNING: u32 = 0
+pub const CLOSING: u32 = 1
+pub const SEALING: u32 = 2
+
+/// Ends admission. The first reason stays. The writer still commits what is queued.
+pub fn stop(core: Core, why: u32) {
+    let _ = core.stop.compare_exchange(RUNNING, why, .AcqRel, .Acquire)
+    core.queue.close()
+}
+
+/// Waits for a flag that the writer always sets. Not cancellable: like Rust's `park`, it returns
+/// only once the answer is there.
+pub fn await_flag(flag: std.sync.WaitFlag) {
+    while !flag.wait_timeout(60_000_000_000) {}
+}
+
+/// Records the first cause. Callers can see it before any answer that it explains.
+pub fn set_cause(core: Core, cause: segment_log.PoisonCause) {
+    core.cause.with { mut c =>
+        if c is .None { c = Option.Some(cause) }
+    }
+    core.poisoned.store(true, .Release)
+}
+
+pub fn is_poisoned(core: Core) -> bool { core.poisoned.load(.Acquire) }
+
+/// Runs once the last handle is gone, and the writer, the sealer and the builder have ended or never
+/// started. After `shut` it gives back memory only. A log that did not get as far as running is not
+/// shut, so this closes what is still open too.
+pub fn free(move core: Core) needs { std.sys.Fs } {
+    let Core { options: _, limits: _, source, readers, reads, sealer, builder, queue, used: _, stop: _, poisoned: _, cause, published, machine, lock, started, ended, traced: _, samples } = move core
+    let out = Outbox.new()
+    std.sync.Channel.close_drain(move queue) { move r: Request => abandon(mut out, move r) }
+    out.flush()
+    let _ = std.sync.Mutex.into_inner(move cause)
+    ReadSource.free(move source)
+    let _ = std.sync.Mutex.into_inner(move readers)
+    ReadGate.free(move reads)
+    Sealer.free(move sealer)
+    Builder.free(move builder)
+    let _ = std.sync.Mutex.into_inner(move published)
+    match std.sync.Mutex.into_inner(move machine) {
+        .Some(m) => Machine.close(move m),
+        .None => {},
+    }
+    match std.sync.Mutex.into_inner(move lock) {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+    std.sync.WaitFlag.close(move started)
+    std.sync.WaitFlag.close(move ended)
+    let _ = std.sync.Mutex.into_inner(move samples)
+}

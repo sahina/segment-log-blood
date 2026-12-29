@@ -1,0 +1,35 @@
+/// Opening a sealed log for reads (rust: engine/reader.rs). No lock is taken and no file changes.
+namespace segment_log.engine
+
+pub fn open_sealed(dir: str, limits: ReadLimits) -> SealedView needs { std.sys.Fs, std.sys.Random } fails { segment_log.OpenError } {
+    let map_key = new_map_key()?
+    try { SealedView.new(survey_sealed(dir, limits, map_key)?, dir, limits) } catch {
+        std.sys.IoError { kind, path } => fail segment_log.OpenError.Io(std.sys.IoError { kind, path }),
+        _ => ?,
+    }
+}
+
+/// What reads of a sealed log need.
+pub struct SealedSurvey {
+    pub log_id: segment_log.codec.LogId
+    /// Oldest first. The last one is the final segment of the sealed log.
+    pub segments: Vec<ReadSegment>
+    pub heads: std.SecureMap<Vec<u8>, segment_log.StreamHead>
+    pub watermark: u64
+}
+
+/// Checks a log as Rust's `LogReader::open` does.
+priv fn survey_sealed(dir: str, limits: ReadLimits, map_key: std.crypto.SipKey) -> SealedSurvey needs { std.sys.Fs } fails { std.sys.IoError, segment_log.OpenError } {
+    let bases = segment_bases(dir)?
+    if bases.len() == 0 { fail .NotSealed }
+    // A seal is the last write to a log, so a torn header-only file means a roll that crashed.
+    if is_torn_header(segment_path(dir, bases[bases.len() - 1]))? { fail .NotSealed }
+    let found = survey(dir, bases, Limits { read: limits }, map_key, 1) { move jobs => run_here(move jobs) }?
+    if !(found.newest.ending is .Sealed) { fail .NotSealed }
+    let last = found.published.newest
+    last.groups_end = found.newest.tail_at
+    let Survey { hash, published, sealed: _, epoch: _, append_time: _, newest_header: _, newest: _, pending: _ } = move found
+    let Published { watermark, heads, sealed, newest: _, groups: _, sizes: _ } = move published
+    sealed.push(last)
+    SealedSurvey { log_id: hash.log, segments: move sealed, heads: move heads, watermark }
+}

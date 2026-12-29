@@ -1,0 +1,107 @@
+/// The checksum against a bitwise reference, what each frame kind is bound to, and the format's
+/// limits (rust: acceptance/codec.rs, codec/closing.rs, format_rules.rs, src/codec/crc.rs).
+namespace segment_log.codec
+
+/// CRC-32C one bit at a time.
+@overflow(wrap)
+priv fn bitwise_crc(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xffffffff
+    for b in bytes {
+        crc ^= b.to_u32()
+        for _ in 0..8u64 { crc = (crc >> 1) ^ (0x82f63b78u32 * (crc & 1)) }
+    }
+    crc ^ 0xffffffff
+}
+
+// CODEC-GROUP.crc
+test "CRC-32C agrees with a bitwise reference at every length and alignment" {
+    let bytes: Vec<u8> = []
+    for i in 0..20_000u64 { bytes.push(((i * 131 + i / 7) % 256).to_u8()) }
+    for from in 0..9u64 {
+        for len in 0..200u64 { assert std.hash.crc32c(bytes.view_range(from, from + len)) == bitwise_crc(bytes.view_range(from, from + len)) }
+    }
+    for len in [255u64, 256, 257, 1023, 4096, 8191, 12_288, 19_990] {
+        let slice = bytes.view_range(1, 1 + len)
+        assert std.hash.crc32c(slice) == bitwise_crc(slice)
+        let cut = len / 3
+        assert std.hash.crc32c_from(std.hash.crc32c(slice[0..cut]), slice[cut..]) == bitwise_crc(slice)
+    }
+}
+
+// CODEC-GROUP.logid
+test "every kind of frame validates only under its own log id" {
+    let log = test_log()
+    let other = LogId.new([9; 16])
+    let frames: Vec<std.bytes.Bytes> = []
+    let group = std.bytes.Bytes.new()
+    sample_group(log, mut group)?
+    frames.push(move group)
+    let footer = std.bytes.Bytes.new()
+    encode_footer(log, 1, 5, .None, [StreamTail { stream: std.bytes.of_str("s"), last_revision: 1, last_offset: 4, last_position: 64 }], mut footer)?
+    frames.push(move footer)
+    let seal = std.bytes.Bytes.new()
+    encode_seal(log, 1, 5, mut seal)
+    frames.push(move seal)
+    let locator = std.bytes.Bytes.new()
+    encode_locator(log, 1, 5, 64, mut locator)
+    frames.push(move locator)
+    let close = std.bytes.Bytes.new()
+    encode_close(log, 1, 5, mut close)
+    frames.push(move close)
+    let keys: Vec<KeyEntry> = [KeyEntry { hash: 7, position: 64, record: 0 }]
+    let built = build(log, 0, 64, move keys)?
+    frames.push(copy_of(built.bytes.view_range(0, built.filter_len)))
+    frames.push(copy_of(built.bytes.view_range(built.filter_len, built.bytes.len())))
+    for frame in frames {
+        assert decode_error(log, frame.view_of()) == .None
+        assert decode_error(other, frame.view_of()) == .Some(.Crc)
+        // Nor does the plain CRC of the frame's bytes pass.
+        let plain = copy_of(frame.view_of())
+        plain.put_u32_le(4, std.hash.crc32c_from(std.hash.crc32c(plain.view_range(0, 4)), plain.view_range(8, plain.len())))
+        assert decode_error(log, plain.view_of()) == .Some(.Crc)
+    }
+}
+
+// CODEC-GROUP.checkvalues
+test "a close or a seal frame with a count or a byte too many is refused" {
+    let log = test_log()
+    for is_close in [true, false] {
+        let frame = std.bytes.Bytes.new()
+        if is_close { encode_close(log, 1, 5, mut frame) } else { encode_seal(log, 1, 5, mut frame) }
+        assert tampered(log, frame.view_of(), 28, 1) is .Some(_)
+        assert resized(log, frame.view_of(), frame.len() + 1) is .Some(_)
+        assert resized(log, frame.view_of(), frame.len() - 1) is .Some(_)
+    }
+}
+
+// CODEC-GROUP.siphash, CODEC-GROUP.filterbits
+test "key hashes depend on the log id, and a filter with one bit cleared answers no" {
+    let log = test_log()
+    assert log.key_hash(std.bytes.of_str("key")) != LogId.new([9; 16]).key_hash(std.bytes.of_str("key"))
+    let keys: Vec<KeyEntry> = []
+    for i in 0..65u64 { keys.push(KeyEntry { hash: log.key_hash(std.bytes.of_str("k$i")), position: 64, record: i.to_u32() }) }
+    let built = build(log, 0, 64, move keys)?
+    let filter = filter_of(log, built)?
+    let blocks = (filter.view_of().len() - 8 * page_count(65)) / BLOCK_BYTES
+    for i in 0..65u64 {
+        let hash = log.key_hash(std.bytes.of_str("k$i"))
+        assert filter.may_contain(hash)
+        let p = probes(hash, blocks)
+        for bit in p.bits {
+            let bytes = std.slice.to_vec(filter.view_of())
+            let at = 8 * page_count(65) + BLOCK_BYTES * p.block + bit / 8
+            let one: u8 = 1
+            bytes[at] = bytes[at] ^ (one << (bit % 8).to_u8())
+            assert !KeyFilter.load(65, bytes.view_of()).may_contain(hash)
+        }
+    }
+}
+
+// FORMAT-RULES.limits
+test "every limit and constant has its value for format version 4" {
+    assert FORMAT_VERSION == 4 && MIN_FORMAT_VERSION == 3 && CLOSE_VERSION == 4
+    assert FRAME_BODY_LIMIT == 16 * 1024 * 1024 && GROUP_BODY_LIMIT == 8 * 1024 * 1024 && ROLL_BYTES_LIMIT == 4000 * 1024 * 1024
+    assert KEYED_RECORD_LIMIT == 1_044_225 && STREAM_LEN_MAX == 1024 && KEY_LEN_MAX == 256
+    assert HEADER_LEN == 64 && BODY_HEADER_LEN == 24 && GROUP_HEADER_LEN == 32 && FOOTER_ENTRY_LEN == 28
+    assert LOCATOR_LEN == 40 && PAGE_SIZE == 4096 && PAGE_ENTRIES == 255 && BLOCK_BYTES == 64 && KEYS_PER_BLOCK == 32
+}

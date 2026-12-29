@@ -1,0 +1,543 @@
+/// The one task that writes (rust: engine/writer.rs, `Machine`).
+///
+/// It gathers a group, writes it, flushes it once, publishes it and only then answers. The first
+/// failed write or flush ends it: the cause is recorded, everybody gets an answer, and nothing is
+/// tried again.
+///
+/// It must never fork or join on the task pool: a pool join can run another caller's work on this
+/// stack, and that work can block. The closing run of a rolled segment is the sealer's
+/// (`sealer.blood`), which runs beside it.
+namespace segment_log.engine
+
+/// What only the writer touches.
+pub linear struct Machine {
+    /// The active segment's file.
+    pub file: std.os.Fd
+    pub active: Active
+    pub keys: Keys
+    /// The log's id. Every segment header repeats it, and each frame's checksum covers it.
+    pub log: segment_log.codec.LogId
+    pub epoch: u64
+    /// The newest group's append time. The next group never gets a lower one.
+    pub append_time: u64
+    /// The last record of each stream in the group being gathered. It overrides the durable heads,
+    /// which the group has not changed yet.
+    pub pending: std.SecureMap<Vec<u8>, Tail>
+    /// Seeds each new segment's `Active.tails`.
+    pub map_key: std.crypto.SipKey
+    /// The sealer has a rolled segment whose result the writer has not collected yet.
+    pub sealing: bool
+}
+
+/// The segment that takes new groups, up to its last durable one.
+pub struct Active {
+    pub base: u64
+    /// Where the next frame goes.
+    pub length: u64
+    /// Whether the last frame is a close frame, so that `close` has nothing to add.
+    pub ends_with_close: bool
+    /// What the segment's footer will name.
+    pub tails: std.SecureMap<Vec<u8>, Tail>
+    /// The body size of that footer.
+    pub footer_body: u64
+}
+
+/// A segment that holds only its header. `tails` is empty.
+pub fn new_active(base: u64, move tails: std.SecureMap<Vec<u8>, Tail>) -> Active {
+    Active { base, length: segment_log.codec.HEADER_LEN, ends_with_close: false, tails: move tails, footer_body: segment_log.codec.FOOTER_HEADER_LEN }
+}
+
+pub fn Machine.close(move m: Machine) needs { std.sys.Fs } {
+    let Machine { file, active: _, keys, log: _, epoch: _, append_time: _, pending: _, map_key: _, sealing: _ } = move m
+    Keys.close(move keys)
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// The group being gathered.
+pub struct Draft {
+    pub base: u64
+    /// Encoded body size.
+    pub size: u64
+    pub requests: Vec<Request>
+    /// The revision of each record, in order.
+    pub assigned: Vec<u64>
+    /// The request of each record, and its place there.
+    pub origins: Vec<Origin>
+    /// What the group adds to `Active.footer_body`.
+    pub footer_growth: u64
+    /// Retries of records in the group. They get its outcome.
+    pub waiters: Vec<Waiter>
+}
+
+@derive(Copy)
+pub struct Origin {
+    pub request: u32
+    pub index: u32
+}
+
+pub struct Waiter {
+    pub request: Request
+    /// Those of the records that it matched.
+    pub positions: Vec<segment_log.Position>
+}
+
+/// What became of a request that the writer took, or of a group that it gathered.
+priv linear enum Taken {
+    /// Everything taken is in the draft or answered.
+    Done
+    /// It did not fit. It ended the group and starts the next one.
+    Deferred(Request)
+    /// The roll that it needed failed. The draft is empty.
+    Stopped { cause: segment_log.PoisonCause, request: Request }
+    /// A key lookup failed. The request that needed it is in the draft, which is not written.
+    LookupFailed(segment_log.PoisonCause)
+}
+
+priv fn new_draft(core: Core, mut m: Machine) -> Draft {
+    m.pending.clear()
+    Draft { base: core.published.with { mut p => p.watermark }, size: segment_log.codec.GROUP_HEADER_LEN, requests: Vec.new_linear<Request>(), assigned: [], origins: [], footer_growth: 0, waiters: Vec.new_linear<Waiter>() }
+}
+
+/// Runs the log's writer until the log is closed, sealed or poisoned, and then ends the sealer and the
+/// builder. Both drivers call it once, beside `run_sealer` and `run_builder`.
+pub fn run(core: Core) needs { std.sys.Fs, std.sys.Clock } {
+    core.started.notify_all()
+    defer core.sealer.quit()
+    defer core.builder.quit()
+    let taken = core.machine.with { mut m => std.mem.replace(mut m, Option.None) }
+    let .Some(m) = taken else { return }
+    m.keys.start_building(core)
+    let buffer = std.bytes.Bytes.new()
+    // The state is the request that did not fit the last group. It starts the next one.
+    loop (deferred: Option<Request> = Option.None) {
+        let next = first_request(core, move deferred)
+        let .Some(first) = next else {
+            finish(core, mut m)
+            break
+        }
+        m.keys.refresh(core)
+        let draft = new_draft(core, mut m)
+        let gathered = gather(core, mut m, mut draft, move first)
+        let late: Option<Request> = match move gathered {
+            .Done => .None,
+            .Deferred(r) => .Some(move r),
+            .Stopped { cause, request } => {
+                refuse_all(core, cause, .Poisoned, move draft, .Some(move request))
+                break
+            },
+            .LookupFailed(cause) => {
+                refuse_all(core, cause, .Indeterminate, move draft, .None)
+                break
+            },
+        }
+        if draft.requests.len_linear() == 0 {
+            answer_all(core, move draft)
+            continue(move late)
+        }
+        // A sealer's failure is met here, before the group is written.
+        if write_pending(core, mut m, false) is .Some(cause) {
+            refuse_all(core, cause, .Poisoned, move draft, move late)
+            break
+        }
+        if commit(core, mut m, mut buffer, draft) is .Some(cause) {
+            refuse_all(core, cause, .Indeterminate, move draft, move late)
+            break
+        }
+        answer_all(core, move draft)
+        continue(move late)
+    }
+    // After a poisoning the sealer may still be at work. Whoever `ended` wakes sees a quiet disk.
+    if m.sealing { let _ = core.sealer.finished(true) }
+    Machine.close(move m)
+    core.ended.notify_all()
+}
+
+/// The next group's first request, or `.None` once admission has ended and the queue is empty.
+priv fn first_request(core: Core, move deferred: Option<Request>) -> Option<Request> {
+    match move deferred {
+        .Some(r) => return .Some(move r),
+        .None => {},
+    }
+    loop {
+        // Read before `recv`: a queue that closes after it may have taken a submit in between.
+        let closed = core.queue.is_closed()
+        let got = try core.queue.recv()
+        match move got {
+            .Ok(r) => return .Some(move r),
+            .Err(_) => {},
+        }
+        if closed { return .None }
+        // Under `scoped`, `recv` also ends when the scope is cancelled. That closes the log.
+        stop(core, CLOSING)
+    }
+}
+
+/// Fills `draft`, starting with `first`. A request that ended the group comes back.
+/// The linger runs from the admission of the group's first new submit, so the time that submit
+/// spent queued behind the previous flush counts.
+priv fn gather(core: Core, mut m: Machine, mut draft: Draft, move first: Request) -> Taken needs { std.sys.Fs, std.sys.Clock } {
+    let linger = core.options.linger.ns.to_u64()
+    // When the writer first saw this group's linger over.
+    let limit: Option<u64> = .None
+    loop (r: Request = move first) {
+        let taken = take(core, mut m, mut draft, move r)
+        match move taken {
+            .Done => {},
+            .Deferred(late) => return .Deferred(move late),
+            .Stopped { cause, request } => return .Stopped { cause, request: move request },
+            .LookupFailed(cause) => return .LookupFailed(cause),
+        }
+        let waited: Option<u64> = if draft.requests.len_linear() == 0 { .None } else {
+            let admitted = draft.requests.view_linear()[0].admitted
+            let now = std.sys.Clock.now()
+            if limit is .None && now >= admitted + linger { limit = .Some(now) }
+            .Some(if now > admitted { now - admitted } else { 0 })
+        }
+        // Without a new submit in the group no linger runs, and after the linger nobody waits.
+        let next = match waited {
+            .Some(ns) if ns < linger => core.queue.recv_timeout(linger - ns).ok(),
+            _ => core.queue.try_recv().ok(),
+        }
+        let .Some(n) = next else { return .Done }
+        // Only submits admitted before the linger was over join. Without this limit, steady
+        // arrivals would keep one group gathering until the byte cap.
+        if limit is .Some(until) && n.admitted > until { return .Deferred(move n) }
+        continue(move n)
+    }
+}
+
+/// Puts one request into the draft or answers it. Gives it back when it does not fit, which ends
+/// the group (rust: writer.rs, `Machine::take`).
+priv fn take(core: Core, mut m: Machine, mut draft: Draft, move r: Request) -> Taken needs { std.sys.Fs } {
+    // Keys come first, so a retry's stale expectations do not matter.
+    let kind = classify(core, m.file, m.active.length, mut m.keys, draft, r.submit)
+    match move kind {
+        .New => {},
+        .DurableRetry(records) => {
+            answer_one(core, move r, .Ok(segment_log.Committed { records: move records, deduplicated: true }))
+            return .Done
+        },
+        // Its originals are not durable yet.
+        .PendingRetry(positions) => {
+            draft.waiters.push_linear(Waiter { request: move r, positions: move positions })
+            return .Done
+        },
+        .Rejected(error) => {
+            answer_one(core, move r, .Err(error))
+            return .Done
+        },
+        .LookupFailed(cause) => {
+            draft.requests.push_linear(move r)
+            return .LookupFailed(cause)
+        },
+    }
+    // Nothing is staged until the whole submit is accepted, so a refused one leaves no trace. A
+    // wrong revision is answered now even if the submit would not fit this group.
+    let checked = core.published.with { mut p => try revisions(r.submit, m.pending, p.heads) }
+    let assigned = match move checked {
+        .Ok(assigned) => assigned,
+        .Err(error) => {
+            answer_one(core, move r, .Err(error))
+            return .Done
+        },
+    }
+    let first = draft.requests.len_linear() == 0
+    let added = measure(r.submit).body - segment_log.codec.GROUP_HEADER_LEN
+    let fits = fits(core.limits, m, draft, r.submit)
+    if !first && (!fits || draft.size + added > core.options.group_byte_cap) { return .Deferred(move r) }
+    if draft.base + draft.assigned.len() > std.u64.MAX - assigned.len() {
+        answer_one(core, move r, .Err(.Exhausted))
+        return .Done
+    }
+    // The roll waits for the group's first new submit, so a group that appends nothing writes
+    // nothing. A segment with no record cannot roll: its successor would take its name.
+    if first && (!fits || m.active.length >= core.options.roll_bytes) && draft.base != m.active.base {
+        if roll(core, mut m, draft.base) is .Some(cause) { return .Stopped { cause, request: move r } }
+        // `group_byte_cap` keeps a submit within an empty segment's closing frames.
+    }
+    stage(mut m, mut draft, r.submit, move assigned)
+    draft.size += added
+    draft.requests.push_linear(move r)
+    .Done
+}
+
+/// Starts the next segment at offset `next`, and gives the old one to the sealer (rust: writer.rs,
+/// `roll`). On a failure the active segment is still the old one.
+priv fn roll(core: Core, mut m: Machine, next: u64) -> Option<segment_log.PoisonCause> needs { std.sys.Fs } {
+    // At most one closing run is pending, so recovery has one case to rebuild.
+    if write_pending(core, mut m, true) is .Some(cause) { return .Some(cause) }
+    // The next segment is durable first, so an old one never has a closing run and no successor.
+    let created = try create_segment(core.source.dir, m.log, next, m.epoch)
+    let file = match move created {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Some(.Io { purpose: .Roll, kind: e.kind }),
+    }
+    // From here only the sealer writes the old segment, and only the writer the new one.
+    let old_file = std.mem.replace(mut m.file, move file)
+    let fresh = new_active(next, std.SecureMap.with_key(m.map_key))
+    let Active { base, length, ends_with_close: _, tails, footer_body: _ } = std.mem.replace(mut m.active, move fresh)
+    core.sealer.give(SealJob { file: move old_file, log: m.log, epoch: m.epoch, base, next, filter_at: length, tails: move tails, keys: m.keys.roll(base, next, length), hash: m.keys.hash })
+    m.sealing = true
+    let (segment, groups) = core.published.with { mut p => publish_roll(mut p, m.epoch) }
+    let kept = sparse(groups, core.source.window)
+    core.source.tables.with { mut t => keep_table(mut t, segment, move kept) }
+    .None
+}
+
+/// Collects the sealer's result, if it is there or `wait` is set, and returns its failure. From then
+/// on lookups go to the segment's key index on disk.
+priv fn write_pending(core: Core, mut m: Machine, wait: bool) -> Option<segment_log.PoisonCause> needs { std.sys.Fs } {
+    if !m.sealing || !core.sealer.finished(wait) { return .None }
+    m.sealing = false
+    let result = core.sealer.take_result()
+    match move result {
+        .Some(.Ok(sealed)) => m.keys.sealed(core, move sealed),
+        .Some(.Err(kind)) => return .Some(.Io { purpose: .Roll, kind }),
+        .None => {},
+    }
+    .None
+}
+
+/// Answers one submit that the group does not hold, and goes on.
+priv fn answer_one(core: Core, move r: Request, move with: Result<segment_log.Committed, segment_log.CommitError>) {
+    let out = Outbox.new()
+    answer(core, mut out, move r, move with)
+    out.flush()
+}
+
+/// The submit's record indexes by stream, then in submit order. It copies no stream id and needs no
+/// map.
+priv fn by_stream(submit: segment_log.Submit) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(submit.records.len())
+    for i in 0..submit.records.len() { order.push(i) }
+    order.sort_unstable_by { a, b =>
+        let streams = std.slice.cmp(submit.records[a].stream.view_of(), submit.records[b].stream.view_of())
+        if streams is .Equal { if a < b { .Less } else { .Greater } } else { streams }
+    }
+    order
+}
+
+priv fn same_stream(submit: segment_log.Submit, a: u64, b: u64) -> bool {
+    std.slice.eq(submit.records[a].stream.view_of(), submit.records[b].stream.view_of())
+}
+
+/// The revision that each record of `submit` gets, or the failure of its first wrong record. A
+/// record sees the records before it: in its own submit, then in the group (`pending`), then in the
+/// log (`heads`) (rust: writer.rs, `revisions`).
+priv fn revisions(submit: segment_log.Submit, pending: std.SecureMap<Vec<u8>, Tail>, heads: std.SecureMap<Vec<u8>, segment_log.StreamHead>) -> Vec<u64> fails { segment_log.CommitError } {
+    let n = submit.records.len()
+    let order = by_stream(submit)
+    let assigned: Vec<u64> = Vec.filled(n, 0)
+    let failure: Option<(u64, segment_log.CommitError)> = .None
+    // The last revision of the stream at hand, and whether one of its records has failed. What
+    // follows a failed record in its stream has no meaning.
+    let actual: Option<u64> = .None
+    let failed = false
+    for k in 0..n {
+        let i = order[k]
+        if k == 0 || !same_stream(submit, order[k - 1], i) {
+            actual = last_revision(submit.records[i].stream, pending, heads)
+            failed = false
+        }
+        if failed { continue }
+        let matches = match submit.records[i].expected {
+            .Empty => actual is .None,
+            .At(revision) => actual == Option.Some(revision),
+        }
+        let error: Option<segment_log.CommitError> = if !matches { .Some(.WrongRevision { index: i, actual }) } else if actual == Option.Some(std.u64.MAX) { .Some(.Exhausted) } else { .None }
+        if error is .Some(e) {
+            failed = true
+            let earlier = if failure is .Some(f) { f.0 < i } else { false }
+            if !earlier { failure = .Some((i, e)) }
+            continue
+        }
+        assigned[i] = if actual is .Some(revision) { revision + 1 } else { 0 }
+        actual = .Some(assigned[i])
+    }
+    if failure is .Some(f) { fail f.1 }
+    assigned
+}
+
+priv fn last_revision(stream: [u8], pending: std.SecureMap<Vec<u8>, Tail>, heads: std.SecureMap<Vec<u8>, segment_log.StreamHead>) -> Option<u64> {
+    if pending.index_of_slice_opt(stream) is .Some(i) { return .Some(pending.values_view()[i].revision) }
+    if heads.index_of_slice_opt(stream) is .Some(i) { return .Some(heads.values_view()[i].revision) }
+    .None
+}
+
+priv fn footer_entry(stream: [u8]) -> u64 { segment_log.codec.FOOTER_ENTRY_LEN + stream.len() }
+
+/// Whether neither the segment nor the group being gathered has a record of `stream`.
+priv fn is_new_stream(m: Machine, stream: [u8]) -> bool {
+    m.pending.index_of_slice_opt(stream) is .None && m.active.tails.index_of_slice_opt(stream) is .None
+}
+
+/// Whether the segment's closing frames still have room for the streams and keys of `submit`
+/// (rust: writer.rs, `fits`).
+priv fn fits(limits: Limits, m: Machine, draft: Draft, submit: segment_log.Submit) -> bool {
+    let most: u64 = 0
+    let keyed: u64 = 0
+    for record in submit.records {
+        most += footer_entry(record.stream)
+        if record.key is .Some(_) { keyed += 1 }
+    }
+    if m.keys.keyed() + keyed > limits.keyed_records { return false }
+    // Nearly every submit fits even if each record starts a stream, which costs no lookup.
+    let known = m.active.footer_body + draft.footer_growth
+    if known + most <= limits.footer_body { return true }
+    let order = by_stream(submit)
+    let growth: u64 = 0
+    for k in 0..order.len() {
+        let repeats = k > 0 && same_stream(submit, order[k - 1], order[k])
+        if !repeats && is_new_stream(m, submit.records[order[k]].stream) { growth += footer_entry(submit.records[order[k]].stream) }
+    }
+    known + growth <= limits.footer_body
+}
+
+/// Adds an accepted submit's records to the group.
+priv fn stage(mut m: Machine, mut draft: Draft, submit: segment_log.Submit, move assigned: Vec<u64>) {
+    let offset = draft.base + draft.assigned.len()
+    for i in 0..submit.records.len() {
+        if is_new_stream(m, submit.records[i].stream) { draft.footer_growth += footer_entry(submit.records[i].stream) }
+        put(mut m.pending, submit.records[i].stream, Tail { revision: assigned[i], offset: offset + i, position: m.active.length })
+        draft.origins.push(Origin { request: draft.requests.len_linear().to_u32(), index: i.to_u32() })
+    }
+    m.keys.stage(submit, m.active.length, draft.assigned.len())
+    draft.assigned.append_move(move assigned)
+}
+
+/// The group's append time: the clock's, but never below the group before it, so a clock that steps
+/// back cannot reorder groups.
+priv fn append_time(previous: u64, wall_ns: i64) -> u64 {
+    if wall_ns > 0 { std.num.max(previous, wall_ns.to_u64() / 1_000_000) } else { previous }
+}
+
+/// Writes the group and flushes it once, then publishes it. On a failure nothing is published.
+priv fn commit(core: Core, mut m: Machine, mut buffer: std.bytes.Bytes, draft: Draft) -> Option<segment_log.PoisonCause> needs { std.sys.Fs, std.sys.Clock } {
+    let time = append_time(m.append_time, std.sys.Clock.wall().ns)
+    buffer.clear()
+    put_group(mut buffer, m.log, GroupHead { epoch: m.epoch, base_offset: draft.base, append_time: time }, draft.requests.view_linear(), draft.assigned)
+    let flush_ns: u64 = 0
+    try {
+        // `write_at` writes every byte or fails.
+        let _ = std.sys.Fs.write_at(m.file, m.active.length, buffer.view_of())?
+        let began = std.sys.Clock.now()
+        std.sys.Fs.sync(m.file, .Stable)?
+        flush_ns = std.sys.Clock.now() - began
+    } catch {
+        std.sys.IoError { kind, path: _ } => return .Some(.Io { purpose: .Group, kind }),
+    }
+    m.append_time = time
+    let position = m.active.length
+    m.active.length += buffer.len()
+    m.active.ends_with_close = false
+    m.active.footer_body += draft.footer_growth
+    for i in 0..m.pending.len() { put(mut m.active.tails, m.pending.keys_view()[i], m.pending.values_view()[i]) }
+    core.published.with { mut p => publish(mut p, m.pending, position, m.active.length, draft.base + draft.assigned.len()) }
+    if core.traced {
+        core.samples.with { mut samples => samples.push(GroupSample { submits: draft.requests.len_linear(), flush_ns }) }
+    }
+    .None
+}
+
+/// The group is durable and published: gives every submit its positions.
+priv fn answer_all(core: Core, move draft: Draft) {
+    let Draft { base, size: _, requests, assigned, origins: _, footer_growth: _, waiters } = move draft
+    let out = Outbox.new()
+    let at: u64 = 0
+    std.Vec.drain_with(move requests) { move r: Request =>
+        let positions: Vec<segment_log.Position> = Vec.with_capacity(r.submit.records.len())
+        for _ in 0..r.submit.records.len() {
+            positions.push(segment_log.Position { offset: base + at, revision: assigned[at] })
+            at += 1
+        }
+        answer(core, mut out, move r, .Ok(segment_log.Committed { records: move positions, deduplicated: false }))
+    }
+    std.Vec.drain_with(move waiters) { move w: Waiter =>
+        let Waiter { request, positions } = move w
+        answer(core, mut out, move request, .Ok(segment_log.Committed { records: move positions, deduplicated: true }))
+    }
+    out.flush()
+}
+
+/// Poisons the log. The cause comes first, so whoever gets one of these answers can read it.
+/// `group` is the answer for the draft: `Indeterminate` if it may have reached the disk, `Poisoned`
+/// if none of it was written. Everything behind it was never written and gets `Poisoned`.
+// Keep `set_cause` first. The VM has no yield point in here, so only a native test catches the other order.
+priv fn refuse_all(core: Core, cause: segment_log.PoisonCause, group: segment_log.CommitError, move draft: Draft, move deferred: Option<Request>) {
+    set_cause(core, cause)
+    core.queue.close()
+    // No key is looked up again.
+    core.builder.quit()
+    let Draft { base: _, size: _, requests, assigned: _, origins: _, footer_growth: _, waiters } = move draft
+    let out = Outbox.new()
+    std.Vec.drain_with(move requests) { move r: Request => answer(core, mut out, move r, .Err(group)) }
+    std.Vec.drain_with(move waiters) { move w: Waiter =>
+        let Waiter { request, positions: _ } = move w
+        answer(core, mut out, move request, .Err(group))
+    }
+    match move deferred {
+        .Some(r) => answer(core, mut out, move r, .Err(.Poisoned)),
+        .None => {},
+    }
+    loop {
+        let got = try core.queue.recv()
+        match move got {
+            .Ok(r) => answer(core, mut out, move r, .Err(.Poisoned)),
+            .Err(_) => break,
+        }
+    }
+    out.flush()
+}
+
+/// Everything accepted is durable and answered: ends the segment. Nothing is tried again after a
+/// failure.
+priv fn finish(core: Core, mut m: Machine) needs { std.sys.Fs } {
+    // The closing run of a rolled segment must be durable before either ending.
+    if write_pending(core, mut m, true) is .Some(cause) {
+        set_cause(core, cause)
+        return
+    }
+    let next = core.published.with { mut p => p.watermark }
+    if core.stop.load(.Acquire) != SEALING {
+        if close(mut m, next) is .Some(cause) { set_cause(core, cause) }
+        return
+    }
+    // A failed seal keeps the lock until the log is closed.
+    if seal(mut m, next) is .Some(cause) {
+        set_cause(core, cause)
+        return
+    }
+    release_lock(core)
+}
+
+/// Says that every group before it was durable. It must be: `finish` runs only after the last
+/// group's flush returned, and never on a poisoned log.
+priv fn close(mut m: Machine, next: u64) -> Option<segment_log.PoisonCause> needs { std.sys.Fs } {
+    if m.active.ends_with_close { return .None }
+    let frame = std.bytes.Bytes.new()
+    segment_log.codec.encode_close(m.log, m.epoch, next, mut frame)
+    if append_frames(mut m, [move frame]) is .Some(kind) { return .Some(.Io { purpose: .Close, kind }) }
+    m.active.ends_with_close = true
+    .None
+}
+
+/// Ends the log. A sealed log has no close frame.
+priv fn seal(mut m: Machine, next: u64) -> Option<segment_log.PoisonCause> needs { std.sys.Fs } {
+    let run = seal_run(m.log, m.epoch, next, m.active.length, m.active.tails)
+    if append_frames(mut m, run) is .Some(kind) { return .Some(.Io { purpose: .Seal, kind }) }
+    .None
+}
+
+/// One write for each frame, then one flush. Returns the first failure and does nothing after it.
+priv fn append_frames(mut m: Machine, frames: Vec<std.bytes.Bytes>) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        for frame in frames {
+            let _ = std.sys.Fs.write_at(m.file, m.active.length, frame.view_of())?
+            m.active.length += frame.len()
+        }
+        std.sys.Fs.sync(m.file, .Stable)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Some(kind),
+    }
+}

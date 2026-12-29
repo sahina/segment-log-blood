@@ -1,5 +1,4 @@
 Package {
     name: "segment_log"
     version: "0.1.0"
-    entry: "segment_log.main"
 }

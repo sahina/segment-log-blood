@@ -1,0 +1,164 @@
+/// What happens before the writer runs: options, directory, lock, first segment
+/// (rust: engine.rs `prepare` and `create_segment`). `recovery.blood` takes up a log that has segments.
+namespace segment_log.engine
+
+pub fn segment_path(dir: str, base: u64) -> str {
+    let digits = "$base"
+    let name = ""
+    for _ in digits.len()..20 { name.push("0") }
+    std.path.join(dir, "$name$digits.seg")
+}
+
+priv fn check_options(o: segment_log.Options) fails { segment_log.OpenError } {
+    if o.linger.ns < 0 { fail .InvalidOptions("linger is negative") }
+    if o.queue_capacity == 0 || o.pending_byte_budget == 0 { fail .InvalidOptions("capacities must be positive") }
+    // The smallest valid group: one record, a one-byte stream id, no key, an empty payload.
+    let smallest = segment_log.codec.GROUP_HEADER_LEN + segment_log.codec.ENTRY_HEADER_LEN + 1
+    if o.group_byte_cap < smallest || o.group_byte_cap > segment_log.codec.GROUP_BODY_LIMIT { fail .InvalidOptions("group byte cap outside limits") }
+    if o.roll_bytes == 0 || o.roll_bytes > segment_log.codec.ROLL_BYTES_LIMIT { fail .InvalidOptions("roll bytes outside limits") }
+}
+
+/// The mode, less the umask, of each file that the library creates: the one that Rust's standard
+/// library gives.
+priv const FILE_MODE: u32 = 438
+
+/// Creates a file for reading and writing. A name that is taken, a dangling link too, is `Exists`.
+priv fn create_new(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, FILE_MODE)?
+}
+
+/// The directory that holds `dir`'s name, as Rust's `Path::parent` gives it. "" is the working
+/// directory. `std.path.parent` takes a last "." for a name, so for `x/.` it would give `x`.
+pub fn parent_dir(dir: str) -> str {
+    let end = dir.len()
+    while end > 1 && (dir.byte(end - 1) == '/' || (dir.byte(end - 1) == '.' && dir.byte(end - 2) == '/')) { end -= 1 }
+    std.path.parent(dir[0..end]) ?? "/"
+}
+
+/// Everything except running the writer, the sealer and the builder. `SegmentLog.open` and
+/// `SegmentLog.scoped` differ only in where `run`, `run_sealer` and `run_builder` run.
+pub fn prepare(dir: str, move options: segment_log.Options, limits: Limits, traced: bool) -> Core needs { std.sys.Fs, std.sys.Random } fails { segment_log.OpenError } {
+    prepare_with(dir, move options, limits, traced, 1) { move jobs => run_here(move jobs) }?
+}
+
+/// `prepare` that cuts the reads of many segments into up to `width` jobs, which `work` runs
+/// (`read_segments_of`).
+pub fn prepare_with(dir: str, move options: segment_log.Options, limits: Limits, traced: bool, width: u64, work: (move Vec<OpenJob>) -> Vec<OpenAnswer>) -> Core needs { std.sys.Fs, std.sys.Random } fails { segment_log.OpenError } {
+    check_options(options)?
+    let lock = take_lock(dir)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let map_key = new_map_key()?
+    let found = recover(dir, options.roll_bytes, limits, map_key, width, work)?
+    match move found {
+        .Some(r) => {
+            let Recovered { log, published, machine } = move r
+            let held: Option<std.os.Fd> = if machine is .Some(_) { .Some(move lock) } else {
+                // A sealed log has no writer, so anyone may open it.
+                std.sys.Fs.close_quiet(move lock)
+                .None
+            }
+            return assemble(dir, move options, limits, traced, log, move held, move machine, move published)
+        },
+        .None => {},
+    }
+    let log = try { new_log_id()? } catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random")) }
+    let file = try {
+        // The log directory's own name must be durable too. A parent of "" is the working directory.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir(dir)))?
+        create_segment(dir, log, 0, 1)?
+    } catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+    let machine = Machine {
+        file: move file
+        active: new_active(0, std.SecureMap.with_key(map_key))
+        keys: Keys.new(KeyHash { log, mask: limits.key_hash_mask }, KeyMap.new(map_key), [])
+        log
+        epoch: 1
+        append_time: 0
+        pending: std.SecureMap.with_key(map_key)
+        map_key
+        sealing: false
+    }
+    let published = Published { watermark: 0, heads: std.SecureMap.with_key(map_key), sealed: [], newest: empty_segment(0, 1), groups: [], sizes: [] }
+    assemble(dir, move options, limits, traced, log, .Some(move lock), .Some(move machine), move published)
+}
+
+pub fn new_map_key() -> std.crypto.SipKey needs { std.sys.Random } fails { segment_log.OpenError } {
+    try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random")) }
+}
+
+/// A log whose writer can start: `machine` appends after the records in `published`. Without a machine
+/// the log is sealed already, and its writer, sealer and builder have nothing to do.
+priv fn assemble(dir: str, move options: segment_log.Options, limits: Limits, traced: bool, log: segment_log.codec.LogId, move lock: Option<std.os.Fd>, move machine: Option<Machine>, move published: Published) -> Core {
+    let writable = machine is .Some(_)
+    let core = Core {
+        source: ReadSource.new(log, dir, limits.read)
+        readers: std.sync.Mutex.new(Vec.new<ReadState>())
+        reads: ReadGate.new()
+        sealer: Sealer.new()
+        builder: Builder.new()
+        limits
+        queue: std.sync.Channel.new<Request>(options.queue_capacity)
+        used: std.sync.Atomic.new(0u64)
+        stop: std.sync.Atomic.new(RUNNING)
+        poisoned: std.sync.Atomic.new(false)
+        cause: std.sync.Mutex.new(Option<segment_log.PoisonCause>.None)
+        published: std.sync.Mutex.new(move published)
+        machine: std.sync.Mutex.new(move machine)
+        lock: std.sync.Mutex.new(move lock)
+        started: std.sync.WaitFlag.new()
+        ended: std.sync.WaitFlag.new()
+        traced
+        samples: std.sync.Mutex.new(Vec.new<GroupSample>())
+        options: move options
+    }
+    if !writable {
+        stop(core, SEALING)
+        core.ended.notify_all()
+    }
+    core
+}
+
+/// 128 random bits.
+priv fn new_log_id() -> segment_log.codec.LogId needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(16)?
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..16u64 { bytes[i] = random[i] }
+    segment_log.codec.LogId.new(bytes)
+}
+
+/// Creates `LOCK` where nothing has its name, and else opens it, as Rust does. A dangling link has
+/// the name and no file, so it is an error and nothing is made where it points.
+priv fn open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { return create_new(path)? } catch {
+        std.sys.IoError { kind, path: taken } => if !(kind is .Exists) { fail std.sys.IoError { kind, path: taken } },
+    }
+    std.sys.Fs.open(path, .ReadWrite)?
+}
+
+/// Creates `dir` (its last component only, as Rust does) and locks `LOCK` inside it.
+pub fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { segment_log.OpenError } {
+    try {
+        try { std.sys.Fs.create_dir_mode(dir, 511)? } catch {
+            std.sys.IoError { kind, path } => if !(kind is .Exists) { fail std.sys.IoError { kind, path } },
+        }
+        let fd = open_lock(std.path.join(dir, "LOCK"))?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        fd
+    } catch {
+        std.sys.IoError { kind, path } => if kind is .WouldBlock { fail .Locked } else { fail .Io(std.sys.IoError { kind, path }) },
+    }
+}
+
+/// Creates a segment that holds only its header. Returns after the file and its name are durable,
+/// so a crash cannot take away a segment that groups were added to.
+pub fn create_segment(dir: str, log: segment_log.codec.LogId, base: u64, epoch: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.with_capacity(segment_log.codec.HEADER_LEN)
+    put_segment_header(mut header, log, base, epoch)
+    let fd = create_new(segment_path(dir, base))?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, header.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    fd
+}

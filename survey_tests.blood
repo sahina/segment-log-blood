@@ -1,0 +1,99 @@
+/// The crash helper itself: which logs `survey` refuses, and which records `holds_all` misses.
+namespace segment_log.testing
+
+/// A segment of two records.
+@derive(Copy)
+priv struct Part {
+    log: u8 = 1
+    version: u16 = segment_log.codec.FORMAT_VERSION
+    epoch: u64 = 1
+    base: u64
+    rolled: bool = true
+    closed: bool = false
+}
+
+/// A whole segment file.
+priv fn part_file(p: Part) -> Vec<u8> {
+    let log = segment_log.codec.LogId.new([p.log; 16])
+    let file = std.bytes.Bytes.new()
+    segment_log.codec.encode_header(segment_log.codec.Header { version: p.version, log_id: [p.log; 16], base_offset: p.base, epoch: p.epoch }, mut file)
+    let entries = [
+        segment_log.codec.Entry { stream: b"s", key: .None, payload: b"one", revision: p.base },
+        segment_log.codec.Entry { stream: b"s", key: .Some(b"key"), payload: b"two", revision: p.base + 1 },
+    ]
+    let position = file.len()
+    let encoded = try segment_log.codec.encode_group(log, p.epoch, p.base, 0, entries, mut file)
+    assert encoded.is_ok()
+    let next = p.base + 2
+    if p.closed { segment_log.codec.encode_close(log, p.epoch, next, mut file) }
+    if p.rolled {
+        let tails: std.SecureMap<Vec<u8>, segment_log.engine.Tail> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([7; 16]))
+        tails.insert(b"s", segment_log.engine.Tail { revision: p.base + 1, offset: p.base + 1, position })
+        let keys: Vec<segment_log.codec.KeyEntry> = [segment_log.codec.KeyEntry { hash: log.key_hash(b"key"), position: position.to_u32(), record: 1 }]
+        let run = segment_log.engine.roll_run(log, p.base, p.epoch, next, file.len(), tails, mut keys)
+        file.push_bytes(run.key_frames.view_of())
+        file.push_bytes(run.footer.view_of())
+        file.push_bytes(run.locator.view_of())
+    }
+    std.bytes.Bytes.into_vec(move file)
+}
+
+/// What `survey` finds wrong in a log of these three segments, or "". `cut` is the length to leave of
+/// the second.
+priv fn verdict(parts: [Part; 3], cut: Option<u64>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/log")?
+    for i in 0..3u64 {
+        let file = part_file(parts[i])
+        if i == 1 && cut is .Some(len) { file.truncate(len) }
+        std.sys.Fs.write("/log/${name_of(parts[i].base)}", file)?
+    }
+    survey("/log")?.wrong ?? ""
+}
+
+test "the crash helper accepts a sound log and refuses segments that do not belong together" {
+    provide { std.sys.MemFs } {
+        let first = Part { base: 0 }
+        let second = Part { base: 2 }
+        let last = Part { base: 4, rolled: false }
+        let older = segment_log.codec.FORMAT_VERSION - 1
+        for (parts, wrong) in [
+            ([first, second, last], ""),
+            ([first, second, Part { base: 4, rolled: false, closed: true }], ""),
+            // Each of these segments is whole in itself.
+            ([first, second, Part { base: 4, rolled: false, log: 2 }], "segment 2 has another log's id"),
+            ([first, Part { base: 2, log: 2 }, last], "segment 1 has another log's id"),
+            ([first, second, Part { base: 4, rolled: false, version: older }], "segment 2 has an older format version"),
+            // A later version may follow an older one, and a later epoch too.
+            ([Part { base: 0, version: older }, second, last], ""),
+            ([first, Part { base: 2, epoch: 2 }, last], "segment 2 has an older epoch"),
+            ([first, second, Part { base: 4, rolled: false, epoch: 2 }], ""),
+            // An older closing run is missing, which open repairs, but not behind an ending.
+            ([first, Part { base: 2, rolled: false }, last], ""),
+            ([first, Part { base: 2, rolled: false }, Part { base: 4, rolled: false, closed: true }], "the log is closed but an older closing run is missing"),
+        ] {
+            assert verdict(parts, .None)? == wrong
+        }
+        // Nothing traps on a file that is shorter than a header.
+        for len in [0u64, 1, segment_log.codec.HEADER_LEN - 1] { assert verdict([first, second, last], .Some(len))? != "" }
+    }
+}
+
+test "the crash helper compares every field of an acknowledged record" {
+    let segments = [scan(part_file(Part { base: 0 })), scan(part_file(Part { base: 2, rolled: false }))]
+    for (offset, revision, stream, keyed, payload, there) in [
+        (0u64, 0u64, "s", false, "one", true),
+        (2, 2, "s", false, "one", true),
+        (1, 0, "s", false, "one", false),
+        (0, 1, "s", false, "one", false),
+        (0, 0, "t", false, "one", false),
+        (0, 0, "s", true, "one", false),
+        (0, 0, "s", false, "two", false),
+        // The key there is not the one of its stream and revision.
+        (1, 1, "s", true, "two", false),
+        (1, 1, "s", false, "two", false),
+        (4, 4, "s", false, "one", false),
+    ] {
+        let one = Acked { offset, stream: stream.clone(), revision, keyed, payload: payload.clone() }
+        assert holds_all(segments, [move one]) == there
+    }
+}

@@ -1,0 +1,351 @@
+/// Finds the record that a key already names, and tells a retry from a new submit
+/// (rust: engine/keys.rs). Only the writer uses it.
+namespace segment_log.engine
+
+/// The hash that the key index and the filters use. Every index entry and every lookup goes through
+/// here. `mask` is all ones, except in tests that make keys share hashes.
+@derive(Copy)
+pub struct KeyHash {
+    pub log: segment_log.codec.LogId
+    pub mask: u64
+}
+
+pub fn KeyHash.of(h: KeyHash, key: [u8]) -> u64 { h.log.key_hash(key) & h.mask }
+
+/// Every key of the log. The active segment's keys are in memory. A sealed segment's are in its key
+/// index on disk, behind its key filter in memory.
+pub linear struct Keys {
+    priv hash: KeyHash
+    priv active: KeyMap
+    /// The rolled segment whose closing run is not durable yet.
+    priv pending: Option<PendingKeys>
+    /// Oldest first. A segment's number is its index, as in `Published.sealed`.
+    priv sealed: Vec<std.sync.Shared<SealedKeys>>
+    /// In front of the oldest segments' filters, once the builder has one.
+    priv filter: Option<std.sync.Shared<LogFilter>>
+    priv buffer: std.bytes.Bytes
+}
+
+priv linear struct PendingKeys {
+    segment: SegmentSpan
+    keys: std.sync.Shared<KeyMap>
+}
+
+/// A segment that takes no more groups: its first offset, the offset after its last, and the file
+/// position where its groups end and its closing run starts.
+@derive(Copy)
+priv struct SegmentSpan {
+    base: u64
+    next: u64
+    filter_at: u64
+}
+
+/// The keys of a segment whose closing run is durable.
+pub struct SealedKeys {
+    priv segment: SegmentSpan
+    /// The file position of the first key index page.
+    priv pages_at: u64
+    priv filter: segment_log.codec.KeyFilter
+}
+
+/// The keys of the segment at offsets `base..next`, whose `filter` came from the key filter frame of
+/// `frame_len` bytes at `filter_at`. The key index frame follows that frame.
+pub fn SealedKeys.new(base: u64, next: u64, filter_at: u64, frame_len: u64, move filter: segment_log.codec.KeyFilter) -> SealedKeys {
+    SealedKeys {
+        segment: SegmentSpan { base, next, filter_at }
+        pages_at: filter_at + frame_len + segment_log.codec.ENVELOPE_LEN + segment_log.codec.BODY_HEADER_LEN
+        filter: move filter
+    }
+}
+
+pub fn SealedKeys.base(s: SealedKeys) -> u64 { s.segment.base }
+pub fn SealedKeys.pages_at(s: SealedKeys) -> u64 { s.pages_at }
+pub fn SealedKeys.count(s: SealedKeys) -> u64 { s.filter.count() }
+pub fn SealedKeys.fence(s: SealedKeys, page: u64) -> u64 { s.filter.fence(page) }
+pub fn SealedKeys.filter_bytes(s: SealedKeys) -> u64 { s.filter.memory_bytes() }
+
+/// Where a sealed segment's key index could name a key, by its filter.
+@derive(Copy)
+priv struct Suspect {
+    segment: SegmentSpan
+    pages_at: u64
+    count: u64
+    pages: segment_log.codec.Pages
+}
+
+priv fn suspect(s: SealedKeys, hash: u64) -> Option<Suspect> {
+    if !s.filter.may_contain(hash) { return .None }
+    .Some(Suspect { segment: s.segment, pages_at: s.pages_at, count: s.filter.count(), pages: s.filter.index_pages(hash) })
+}
+
+/// The key state of a log that `active` and `sealed` (oldest first) describe. The next segment's
+/// maps take the hash key of `active`.
+pub fn Keys.new(hash: KeyHash, move active: KeyMap, move sealed: Vec<SealedKeys>) -> Keys {
+    let shared = Vec.new_linear<std.sync.Shared<SealedKeys>>()
+    std.Vec.drain_with(move sealed) { move s: SealedKeys => shared.push_linear(std.sync.Shared.new(move s)) }
+    Keys { hash, active: move active, pending: .None, sealed: move shared, filter: .None, buffer: std.bytes.Bytes.new() }
+}
+
+pub fn Keys.close(move k: Keys) {
+    let Keys { hash: _, active: _, pending, sealed, filter, buffer: _ } = move k
+    drop_filter(move filter)
+    match move pending { .Some(p) => PendingKeys.free(move p), .None => {} }
+    std.Vec.drain_with(move sealed) { move s: std.sync.Shared<SealedKeys> => std.sync.Shared.release(move s) }
+}
+
+priv fn PendingKeys.free(move p: PendingKeys) {
+    let PendingKeys { segment: _, keys } = move p
+    std.sync.Shared.release(move keys)
+}
+
+/// Tells the builder of the segments that were sealed before this writer ran.
+pub fn Keys.start_building(k: Keys, core: Core) needs { std.sys.Fs } {
+    for i in 0..k.sealed.len_linear() { add_segment(core, k.sealed.view_linear()[i].share(), .None) }
+}
+
+/// Takes the builder's newest filter, if there is one.
+pub fn Keys.refresh(mut k: Keys, core: Core) {
+    match move core.builder.take_ready() {
+        .Some(f) => drop_filter(std.mem.replace(mut k.filter, Option.Some(move f))),
+        .None => {},
+    }
+}
+
+/// The keyed records of the active segment and of the group being gathered.
+pub fn Keys.keyed(k: Keys) -> u64 { k.active.len() }
+
+/// Adds the keys of an accepted submit whose group will go to `position`. `first` is the submit's
+/// first record in the group.
+pub fn Keys.stage(mut k: Keys, submit: segment_log.Submit, position: u64, first: u64) {
+    for i in 0..submit.records.len() {
+        if submit.records[i].key is .Some(key) {
+            k.active.insert(key, KeyPlace { position: position.to_u32(), record: (first + i).to_u32() })
+        }
+    }
+}
+
+/// Starts a roll: lookups go on in the old map until the segment's closing run is durable. Returns
+/// that map for the sealer.
+pub fn Keys.roll(mut k: Keys, base: u64, next: u64, filter_at: u64) -> std.sync.Shared<KeyMap> {
+    // The next segment likely holds as many keys. Sized now, it need not grow while the writer waits.
+    let fresh = k.active.sized_like()
+    let keys = std.sync.Shared.new(std.mem.replace(mut k.active, move fresh))
+    let mine = keys.share()
+    // The writer collects one closing run before the next roll.
+    assert k.pending is .None
+    match move std.mem.replace(mut k.pending, Option.Some(PendingKeys { segment: SegmentSpan { base, next, filter_at }, keys: move mine })) {
+        .Some(p) => PendingKeys.free(move p),
+        .None => {},
+    }
+    keys
+}
+
+/// Ends a roll once its closing run is durable.
+pub fn Keys.sealed(mut k: Keys, core: Core, move sealed: SealedKeys) needs { std.sys.Fs } {
+    let segment = std.sync.Shared.new(move sealed)
+    let mine = segment.share()
+    k.sealed.push_linear(move mine)
+    let spent: Option<std.sync.Shared<KeyMap>> = match move std.mem.replace(mut k.pending, Option.None) {
+        .Some(p) => {
+            let PendingKeys { segment: _, keys } = move p
+            .Some(move keys)
+        },
+        .None => .None,
+    }
+    add_segment(core, move segment, move spent)
+    k.refresh(core)
+}
+
+/// What a submit is, by its keys.
+pub enum Classification {
+    /// None of its keys is in the log or in the group being gathered.
+    New
+    /// Every record has a key that names the same record in the log.
+    DurableRetry(Vec<segment_log.Position>)
+    /// The same, and at least one of them is in the group being gathered.
+    PendingRetry(Vec<segment_log.Position>)
+    Rejected(segment_log.CommitError)
+    LookupFailed(segment_log.PoisonCause)
+}
+
+/// The record that a key names.
+@derive(Copy)
+priv struct Original {
+    position: segment_log.Position
+    /// It is in the group being gathered.
+    pending: bool
+    /// The incoming record has its stream and payload.
+    same: bool
+}
+
+/// Checks the keys of `submit` in order. `staged` is the group being gathered, `file` the active
+/// segment's, and `position` where the group will go (rust: keys.rs, `classify`).
+pub fn classify(core: Core, file: std.os.Fd, position: u64, mut k: Keys, staged: Draft, submit: segment_log.Submit) -> Classification needs { std.sys.Fs } {
+    let positions: Vec<segment_log.Position> = []
+    let pending = false
+    for i in 0..submit.records.len() {
+        if submit.records[i].key is .Some(key) {
+            let found = match try find(core, file, position, mut k, staged, submit.records[i], key) {
+                .Ok(found) => found,
+                .Err(cause) => return .LookupFailed(cause),
+            }
+            let .Some(original) = found else { continue }
+            if !original.same { return .Rejected(.KeyConflict { index: i }) }
+            if original.pending { pending = true }
+            positions.push(original.position)
+        }
+    }
+    if positions.len() == 0 { return .New }
+    if positions.len() < submit.records.len() { return .Rejected(.PartialRetry) }
+    if pending { .PendingRetry(move positions) } else { .DurableRetry(move positions) }
+}
+
+priv fn find(core: Core, file: std.os.Fd, position: u64, mut k: Keys, staged: Draft, incoming: segment_log.NewRecord, key: [u8]) -> Option<Original> needs { std.sys.Fs } fails { segment_log.PoisonCause } {
+    if k.active.get(key) is .Some(at) {
+        if at.position.to_u64() == position { return .Some(staged_record(staged, at.record.to_u64(), incoming)) }
+        return .Some(active_record(core, file, mut k.buffer, at, incoming, key)?)
+    }
+    let rolled: Option<(SegmentSpan, KeyPlace)> = match k.pending {
+        .Some(p) => {
+            let place = std.sync.Shared.with(p.keys) { keys => keys.get(key) }
+            if place is .Some(at) { .Some((p.segment, at)) } else { .None }
+        },
+        .None => .None,
+    }
+    let sealed = k.sealed.len_linear()
+    if rolled is .Some(r) {
+        let found = recorded(core.source, mut k, r.0, r.1, incoming, key)?
+        // The map is exact, so another key there is damage.
+        let .Some(original) = found else { fail damaged(r.0.base, r.1.position.to_u64()) }
+        return .Some(original)
+    }
+    if sealed == 0 { return .None }
+    let hash = k.hash.of(key)
+    // A Bloom filter has no false "no", so one from the log's filter skips the segments it covers.
+    let skip: u64 = if k.filter is .Some(f) {
+        std.sync.Shared.with(f) { one =>
+            let covered = one.covered()
+            if covered > 0 && !one.may_contain(hash) { covered } else { 0 }
+        }
+    } else { 0 }
+    // Each probe below misses the caches, and its early exit would take those misses one after
+    // another. Loading every filter's line first lets the misses overlap.
+    let lines: u8 = 0
+    for i in skip..sealed { lines = lines ^ std.sync.Shared.with(k.sealed.view_linear()[i]) { s => s.filter.touch(hash) } }
+    let _ = std.u8.black_box(lines)
+    let segment = sealed
+    while segment > skip {
+        segment -= 1
+        let maybe = std.sync.Shared.with(k.sealed.view_linear()[segment]) { s => suspect(s, hash) }
+        let .Some(at) = maybe else { continue }
+        if indexed(core.source, mut k, segment, at, hash, incoming, key)? is .Some(original) { return .Some(original) }
+    }
+    .None
+}
+
+priv fn damaged(segment: u64, position: u64) -> segment_log.PoisonCause { .Corrupt { segment, position } }
+
+/// A record of the group being gathered. It is compared in memory.
+priv fn staged_record(staged: Draft, record: u64, incoming: segment_log.NewRecord) -> Original {
+    let origin = staged.origins[record]
+    let request: view Request = staged.requests.view_linear()[origin.request.to_u64()]
+    let own: view segment_log.NewRecord = request.submit.records[origin.index.to_u64()]
+    Original {
+        position: segment_log.Position { offset: staged.base + record, revision: staged.assigned[record] }
+        pending: true
+        same: std.slice.eq(own.stream, incoming.stream) && std.slice.eq(own.payload, incoming.payload)
+    }
+}
+
+/// A durable record of the active segment. Its group must be the one that was published there.
+priv fn active_record(core: Core, file: std.os.Fd, mut buffer: std.bytes.Bytes, at: KeyPlace, incoming: segment_log.NewRecord, key: [u8]) -> Original needs { std.sys.Fs } fails { segment_log.PoisonCause } {
+    let position = at.position.to_u64()
+    let (base, group) = core.published.with { mut p => (p.newest.base, group_at_position(p, position)) }
+    let .Some(g) = group else { fail damaged(base, position) }
+    read_exact(file, position, g.length, .Lookup, mut buffer)?
+    let found = compare(core.source.log, buffer.view_of(), base, position, g.base, g.base + g.count, g.count, at.record.to_u64(), incoming, key)?
+    // The map is exact, so another key there is damage.
+    let .Some(original) = found else { fail damaged(base, position) }
+    original
+}
+
+/// The record of a closed segment that a key place names, or `.None` when it holds another key.
+priv fn recorded(source: ReadSource, mut k: Keys, segment: SegmentSpan, at: KeyPlace, incoming: segment_log.NewRecord, key: [u8]) -> Option<Original> needs { std.sys.Fs } fails { segment_log.PoisonCause } {
+    let position = at.position.to_u64()
+    let left = if segment.filter_at > position { segment.filter_at - position } else { 0 }
+    if left < segment_log.codec.ENVELOPE_LEN { fail damaged(segment.base, position) }
+    read_closed(source, segment.base, position, segment_log.codec.ENVELOPE_LEN, .Lookup, mut k.buffer)?
+    let length = (try segment_log.codec.frame_len(k.buffer.view_of())).ok() ?? 0
+    if length == 0 || length > left { fail damaged(segment.base, position) }
+    read_closed(source, segment.base, position, length, .Lookup, mut k.buffer)?
+    compare(source.log, k.buffer.view_of(), segment.base, position, segment.base, segment.next, 0, at.record.to_u64(), incoming, key)?
+}
+
+/// The record that a sealed segment's key index has for `key`, or `.None`: a filter can be wrong, and
+/// keys can share a hash.
+priv fn indexed(source: ReadSource, mut k: Keys, number: u64, at: Suspect, hash: u64, incoming: segment_log.NewRecord, key: [u8]) -> Option<Original> needs { std.sys.Fs } fails { segment_log.PoisonCause } {
+    for page in at.pages.from..at.pages.to {
+        let page_at = at.pages_at + segment_log.codec.PAGE_SIZE * page
+        read_closed(source, at.segment.base, page_at, segment_log.codec.PAGE_SIZE, .KeyIndex, mut k.buffer)?
+        let fence = std.sync.Shared.with(k.sealed.view_linear()[number]) { s => s.filter.fence(page) }
+        // Copied out, because the records' frames use the same buffer. Nearly always there is one.
+        let places = places_of(source.log, k.buffer.view_of(), at, page, fence, hash) ?? { fail damaged(at.segment.base, page_at) }
+        for place in places {
+            let position = place.position.to_u64()
+            // No group starts there, so the page is what is damaged.
+            if position < segment_log.codec.HEADER_LEN || position >= at.segment.filter_at { fail damaged(at.segment.base, page_at) }
+            if recorded(source, mut k, at.segment, place, incoming, key)? is .Some(original) { return .Some(original) }
+        }
+    }
+    .None
+}
+
+/// The entries for `hash` on a page of a key index, or `.None` when the page is damaged.
+priv fn places_of(log: segment_log.codec.LogId, bytes: [u8], at: Suspect, page: u64, fence: u64, hash: u64) -> Option<Vec<KeyPlace>> {
+    let .Ok(entries) = try segment_log.codec.decode_page(log, at.segment.base, bytes, page, at.count, fence) else { return .None }
+    let places: Vec<KeyPlace> = []
+    let i = entries.lower_bound(hash)
+    while i < entries.len() && entries.entry(i).hash == hash {
+        places.push(KeyPlace { position: entries.entry(i).position, record: entries.entry(i).record })
+        i += 1
+    }
+    .Some(move places)
+}
+
+/// Compares the incoming record with the one that `frame` holds at index `record`. `frame` was read at
+/// `position` of segment `segment`. Its records must lie in offsets `low..high`, and be `count` if that
+/// is not 0. `.None` when the record holds another key.
+priv fn compare(log: segment_log.codec.LogId, frame: [u8], segment: u64, position: u64, low: u64, high: u64, count: u64, record: u64, incoming: segment_log.NewRecord, key: [u8]) -> Option<Original> fails { segment_log.PoisonCause } {
+    let .Ok(decoded) = try segment_log.codec.decode(log, frame) else { fail damaged(segment, position) }
+    let .Group(group) = decoded.body else { fail damaged(segment, position) }
+    let inside = group.base_offset >= low && group.base_offset + group.count <= high && (count == 0 || group.count == count)
+    if !inside || record >= group.count { fail damaged(segment, position) }
+    let at: u64 = 0
+    for _ in 0..record { let _ = segment_log.codec.next_entry(group.records, mut at) }
+    let entry = segment_log.codec.next_entry(group.records, mut at)
+    let named = if entry.key is .Some(own) { std.slice.eq(own, key) } else { false }
+    if !named { return .None }
+    .Some(Original {
+        position: segment_log.Position { offset: group.base_offset + record, revision: entry.revision }
+        pending: false
+        same: std.slice.eq(entry.stream, incoming.stream) && std.slice.eq(entry.payload, incoming.payload)
+    })
+}
+
+/// `read_exact` from the file of the closed segment that starts at offset `base`.
+priv fn read_closed(source: ReadSource, base: u64, at: u64, len: u64, purpose: segment_log.Purpose, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { segment_log.PoisonCause } {
+    into.clear()
+    let got = try { read_file(source, base, at, len, mut into)? } catch {
+        std.sys.IoError { kind, path: _ } => fail .Io { purpose, kind },
+    }
+    if got < len { fail .Io { purpose, kind: .UnexpectedEof } }
+}
+
+/// Fills `into` with the `len` bytes at `at`. A file that ends before them is an error, never a miss.
+priv fn read_exact(file: std.os.Fd, at: u64, len: u64, purpose: segment_log.Purpose, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { segment_log.PoisonCause } {
+    into.clear()
+    let got = try { std.sys.Fs.read_at(file, at, len, mut into)? } catch {
+        std.sys.IoError { kind, path: _ } => fail .Io { purpose, kind },
+    }
+    if got < len { fail .Io { purpose, kind: .UnexpectedEof } }
+}

@@ -1,0 +1,232 @@
+/// The public types, errors and options. They mean what segment-log-core/src/api.rs means.
+/// Blood has no plain type aliases, so Rust's `LogOffset` and `Revision` are `u64` here.
+namespace segment_log
+
+/// Defaults are Rust's.
+@derive(Copy)
+pub struct Options {
+    /// How long a group waits for more submits, counted from the admission of its first one.
+    pub linger: std.time.Duration = std.time.Duration { ns: 1_000_000 }
+    /// Largest group body in bytes. A submit that cannot fit alone gets `TooLarge`.
+    pub group_byte_cap: u64 = 1_048_576
+    /// Roll the active segment when it reaches this size.
+    pub roll_bytes: u64 = 67_108_864
+    /// Submits the queue holds before `append` fails `Full`.
+    pub queue_capacity: u64 = 4096
+    /// Ceiling on the charges of accepted, unanswered submits (`segment_log.engine.measure`).
+    pub pending_byte_budget: u64 = 16_777_216
+}
+
+/// At least one record. New records commit all or none.
+pub struct Submit {
+    pub records: Vec<NewRecord>
+}
+
+pub struct NewRecord {
+    pub stream: Vec<u8>
+    pub expected: ExpectedRevision
+    /// Scoped to the whole log.
+    pub key: Option<Vec<u8>> = Option.None
+    pub payload: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpectedRevision {
+    /// The stream has no records.
+    Empty
+    /// The stream's last revision is exactly this.
+    At(u64)
+}
+
+/// One position for each record, in submit order.
+@derive(Eq, Show)
+pub struct Committed {
+    pub records: Vec<Position>
+    /// The submit matched records that were already in the log and appended nothing.
+    pub deduplicated: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub offset: u64
+    pub revision: u64
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    pub offset: u64
+    pub stream: Vec<u8>
+    pub revision: u64
+    pub key: Option<Vec<u8>>
+    pub payload: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamHead {
+    pub revision: u64
+    pub offset: u64
+}
+
+/// One finished submit of a `Completions` inbox. `token` is what the caller gave `append_to`.
+pub struct Completion {
+    pub token: u64
+    pub result: Result<Committed, CommitError>
+}
+
+/// `append` failed at once and queued nothing.
+@derive(Eq)
+pub enum AppendError {
+    /// No queue slot or byte budget right now. A later try can succeed.
+    Full
+    /// The submit can never fit under these options.
+    TooLarge
+    Invalid(str)
+    /// `seal` or `close` has started.
+    Sealed
+    Poisoned
+}
+
+@derive(Copy, Eq)
+pub enum CommitError {
+    /// No offsets or revisions are left for the submit.
+    Exhausted
+    WrongRevision { index: u64, actual: Option<u64> }
+    KeyConflict { index: u64 }
+    PartialRetry
+    /// The writer failed while this submit was in flight. It may or may not be durable.
+    Indeterminate
+    /// The writer failed before it wrote any byte of this submit.
+    Poisoned
+}
+
+@derive(Eq)
+pub enum OpenError {
+    Exhausted
+    Locked
+    InvalidOptions(str)
+    Corrupt { segment: u64, position: u64 }
+    LogIdMismatch { segment: u64 }
+    Gap { segment: u64 }
+    NotSealed
+    UnsupportedVersion(u16)
+    Io(std.sys.IoError)
+}
+
+@derive(Eq)
+pub enum ReadError {
+    Corrupt { segment: u64, position: u64 }
+    Io(std.sys.IoError)
+    /// The log was closed, and this handle to it outlived the close (`SegmentLog.share`). A `LogReader`
+    /// never fails with it.
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum SealError {
+    Poisoned
+    /// The log was closed or already closing. This call sealed nothing. It takes a handle that outlives
+    /// the close (`SegmentLog.share`), or a `scoped` whose scope is cancelled.
+    Closed
+}
+
+/// The first failure that the writer saw. It never changes while the log is open.
+@derive(Copy, Eq)
+pub enum PoisonCause {
+    /// A file call failed. An OS error without a name of its own is `IoKind.Other { code }`.
+    Io { purpose: Purpose, kind: std.sys.IoKind }
+    /// A key lookup found damage at `position`.
+    Corrupt { segment: u64, position: u64 }
+}
+
+/// What a file call was for.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    Open
+    Group
+    Recovery
+    Lookup
+    Roll
+    Summary
+    KeyFilter
+    KeyIndex
+    Seal
+    LogFilter
+    Close
+}
+
+const POISONED: str = "the writer stopped after a failure; reopen the log"
+
+impl Show for AppendError {
+    fn show(e: AppendError, mut s: str) {
+        match e {
+            .Full => s.push("the log's queue or pending byte budget is full"),
+            .TooLarge => s.push("the submit is larger than a group or the pending byte budget"),
+            .Invalid(reason) => s.push("invalid submit: $reason"),
+            .Sealed => s.push("the log is sealed"),
+            .Poisoned => s.push(POISONED),
+        }
+    }
+}
+
+impl Show for CommitError {
+    fn show(e: CommitError, mut s: str) {
+        match e {
+            .Exhausted => s.push("the submit needs more offsets or revisions than are left"),
+            .WrongRevision { index, actual } => {
+                s.push("record $index expects another revision: its stream ")
+                match actual {
+                    .Some(revision) => s.push("is at $revision"),
+                    .None => s.push("has no records"),
+                }
+            },
+            .KeyConflict { index } => s.push("record $index reuses a key with another stream or payload"),
+            .PartialRetry => s.push("the submit mixes retried records with other ones"),
+            .Indeterminate => s.push("the writer failed, and the submit may or may not be durable"),
+            .Poisoned => s.push(POISONED),
+        }
+    }
+}
+
+impl Show for OpenError {
+    fn show(e: OpenError, mut s: str) {
+        match e {
+            .Exhausted => s.push("the log has no writer epoch left"),
+            .Locked => s.push("another process or handle holds the log's lock"),
+            .InvalidOptions(reason) => s.push("invalid options: $reason"),
+            .Corrupt { segment, position } => s.push("segment $segment is corrupt at byte $position"),
+            .LogIdMismatch { segment } => s.push("segment $segment has another log's id"),
+            .Gap { segment } => s.push("segment $segment does not start where the records before it end"),
+            .NotSealed => s.push("the log is not sealed"),
+            .UnsupportedVersion(version) => s.push("a segment has format version $version, which this build cannot read"),
+            .Io(error) => s.push("an I/O error: ${error.kind} ${error.path}"),
+        }
+    }
+}
+
+impl Show for ReadError {
+    fn show(e: ReadError, mut s: str) {
+        match e {
+            .Corrupt { segment, position } => s.push("segment $segment is corrupt at byte $position"),
+            .Io(error) => s.push("an I/O error: ${error.kind} ${error.path}"),
+            .Closed => s.push("the log is closed"),
+        }
+    }
+}
+
+impl Show for SealError {
+    fn show(e: SealError, mut s: str) {
+        match e {
+            .Poisoned => s.push(POISONED),
+            .Closed => s.push("the log closed before it could be sealed"),
+        }
+    }
+}
+
+impl Show for PoisonCause {
+    fn show(c: PoisonCause, mut s: str) {
+        match c {
+            .Io { purpose, kind } => s.push("$purpose: $kind"),
+            .Corrupt { segment, position } => s.push("damage in segment $segment at position $position"),
+        }
+    }
+}

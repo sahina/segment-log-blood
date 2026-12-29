@@ -1,0 +1,125 @@
+/// Every caller of a group gets its own answer, however it waits for it (rust:
+/// acceptance/delivery.rs).
+namespace segment_log
+
+/// Polls `try_wait` until the answer is out.
+priv fn poll_answer(move p: Pending) -> Result<Committed, CommitError> needs { std.sys.Clock } {
+    loop (q: Pending = move p) {
+        match move q.try_wait() {
+            .Ok(r) => return r.clone(),
+            .Err(again) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(move again)
+            },
+        }
+    }
+}
+
+priv fn note(answers: std.sync.Shared<std.sync.Mutex<Vec<(u64, str)>>>, caller: u64, word: str) {
+    std.sync.Shared.with_mutex(answers) { mut a => a.push((caller, word.clone())) }
+}
+
+/// One group of `size` callers behind a held flush. Caller `i` sends the payload "i" and by `i % 5`
+/// waits at once, waits late, polls, lets its handle go, or reads an inbox. Returns what each one
+/// that waited heard.
+priv fn one_group(log: SegmentLog, gate: std.sync.Shared<std.sync.Mutex<segment_log.testing.Gate>>, size: u64, fails: bool) -> Vec<(u64, str)> needs { std.sys.Clock, std.tasks.Tasks } fails { AppendError, std.tasks.Cancelled } {
+    let answers = std.sync.Shared.new_mutex(Vec<(u64, str)>.new())
+    defer std.sync.Shared.release_mutex(move answers)
+    let inbox = Completions.new()
+    defer inbox.close()
+    segment_log.testing.hold(gate, "sync", ".seg")
+    queue_all(log, inbox, size, [[plain("first", "first")]])?
+    assert segment_log.testing.await_held(gate)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..size {
+            if i % 5 == 4 {
+                assert (try queue_all(log, inbox, i, [[plain("$i", "$i")]])).is_ok()
+                continue
+            }
+            tasks.push_linear(fork {
+                try {
+                    let p = log.append(Submit { records: [plain("$i", "$i")] })?
+                    match i % 5 {
+                        0 => note(answers, i, answer_word(try p.wait())),
+                        1 => {
+                            std.sys.Clock.sleep(std.time.millis(50))
+                            note(answers, i, answer_word(try p.wait()))
+                        },
+                        2 => note(answers, i, answer_word(poll_answer(move p))),
+                        _ => p.release(),
+                    }
+                } catch { _ => { assert false } }
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+        segment_log.testing.hold(gate, "sync", ".seg")
+        segment_log.testing.release(gate)
+        assert segment_log.testing.await_held(gate)
+        if fails { segment_log.testing.release_failed(gate) } else { segment_log.testing.release(gate) }
+        std.Vec.drain_with(move tasks) { move t: std.tasks.Task<(), std.tasks.NoError> => std.tasks.Task.join_ok(move t) }
+    }
+    let done: Vec<Completion> = []
+    while inbox.wait(mut done)? > 0 {}
+    for d in done { if d.token < size { note(answers, d.token, answer_word(d.result)) } }
+    std.sync.Shared.with_mutex(answers) { mut a => a.clone() }
+}
+
+// ACK-DELIVERY.ok
+test "every caller of a durable group gets its own position once, however it waits" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for size in [1u64, 4, 5, 20, 21, 85] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", NOW) { log =>
+                    segment_log.testing.forget(gate)
+                    let heard = one_group(log, gate, size, false)?
+                    // Every fifth let its handle go. Its record is in the group all the same.
+                    assert heard.len() == size - (size + 1) / 5
+                    assert log.watermark() == size + 1 && segment_log.testing.calls_of(gate, "sync", ".seg") == 2
+                    let back = log.read(0, 100)?
+                    let callers: Vec<u64> = []
+                    for (caller, word) in heard {
+                        callers.push(caller)
+                        let found = 0u64
+                        for r in back {
+                            if r.payload == segment_log.testing.bytes("$caller") {
+                                assert word == "at ${r.offset}"
+                                found += 1
+                            }
+                        }
+                        assert found == 1
+                    }
+                    callers.sort()
+                    for i in 1..callers.len() { assert callers[i - 1] < callers[i] }
+                }?
+            }
+        }
+    }
+}
+
+// ACK-DELIVERY.fail, ACK-DELIVERY.crash
+test "every caller of a failed group gets an unknown outcome, and the group reopens whole or not at all" (seed: u64) {
+    provide { segment_log.testing.Machine } {
+        for crash in [false, true] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let gate = segment_log.testing.new_gate()
+            defer std.sync.Shared.release_mutex(move gate)
+            provide { segment_log.testing.GateFs(gate.share()) } {
+                SegmentLog.scoped("/log", NOW) { log =>
+                    let heard = one_group(log, gate, 21, true)?
+                    assert heard.len() == 17
+                    for (_, word) in heard { assert word == "indeterminate" }
+                    assert says(log, [plain("e", "e")]) == "poisoned" && log.watermark() == 1
+                }?
+            }
+            if crash { let _ = std.sim.Disk.run(.CutCrash { seed })? }
+            SegmentLog.scoped("/log", NOW) { log =>
+                let n = log.watermark()
+                assert n == 22 || (crash && n == 1)
+            }?
+        }
+    }
+}

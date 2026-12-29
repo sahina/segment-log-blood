@@ -1,0 +1,56 @@
+/// The flush between a closing run's key frames and its footer.
+namespace segment_log.engine
+
+/// Where the groups end in the segment here.
+priv const RUN_AT: u64 = 100
+
+/// Writes a closing run and cuts the power at operation `at`, or never for 0. Returns whether the file
+/// then has the whole footer and locator, whether it has the whole key frames, and the operations made.
+priv fn cut_run(at: u64, before: bool, seed: u64) -> (bool, bool, u64) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    if at > 0 { let _ = std.sim.Disk.run(.Cut { at, before })? }
+    let tails: std.SecureMap<Vec<u8>, Tail> = empty_map()
+    tails.insert(b"s", Tail { revision: 0, offset: 0, position: 64 })
+    let keys: Vec<segment_log.codec.KeyEntry> = [segment_log.codec.KeyEntry { hash: 5, position: 64, record: 0 }]
+    let run = roll_run(segment_log.codec.LogId.new([3; 16]), 0, 1, 1, RUN_AT, tails, mut keys)
+    let fd: std.os.Fd = std.sys.Fs.open("/segment", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let groups: Vec<u8> = Vec.filled(RUN_AT, 7u8)
+    let _ = std.sys.Fs.write_at(fd, 0, groups)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+    let _ = write_frames(fd, RUN_AT, run)
+    let edges = if std.sim.Disk.run(.CutState)? is .Cut { edges, .. } { edges } else { 0 }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let file = std.sys.Fs.read("/segment")?
+    let footer_at = RUN_AT + run.key_frames.len()
+    let locator_at = footer_at + run.footer.len()
+    let ended = file.len() == locator_at + run.locator.len() && std.slice.eq(file[footer_at..locator_at], run.footer.view_of()) && std.slice.eq(file[locator_at..], run.locator.view_of())
+    let keyed = file.len() >= footer_at && std.slice.eq(file[RUN_AT..footer_at], run.key_frames.view_of())
+    (ended, keyed, edges)
+}
+
+@timeout(ms: 60_000)
+test "a closing run that was cut short never has a whole footer and locator behind damaged key frames" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (ended, keyed, edges) = cut_run(0, false, seed)?
+        assert ended && keyed
+        // Crashes in which the footer and the locator reached the disk without the last flush.
+        let met: u64 = 0
+        // The writes of the footer and the locator, and the last flush. Just before that flush all of
+        // the run is written, so most crashes are there: without the flush after the key frames, a crash
+        // rarely keeps the end of the run and loses a part of its start.
+        for at in edges - 2..=edges {
+            for before in [true, false] {
+                let last = at == edges && before
+                for crash in 0..(if last { 512u64 } else { 8 }) {
+                    let (whole, intact, _) = cut_run(at, before, seed * 512 + crash)?
+                    assert intact || !whole
+                    if whole && last { met += 1 }
+                }
+            }
+        }
+        assert met > 0
+    }
+}

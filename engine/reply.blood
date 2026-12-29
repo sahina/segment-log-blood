@@ -1,0 +1,105 @@
+/// How an answer reaches its caller (rust: engine/reply.rs).
+///
+/// A submit answers into a slot of its own, which `Pending.wait` blocks on, or into an inbox that
+/// many submits share. The writer sends one message for each inbox in a group, however many of the
+/// group's submits it holds, so a thousand submits cost it one wake-up and not a thousand.
+namespace segment_log.engine
+
+pub struct Slot {
+    pub answer: std.sync.Mutex<Option<Result<segment_log.Committed, segment_log.CommitError>>>
+    pub flag: std.sync.WaitFlag
+}
+
+/// The writer's half of one answer. It is linear, so the compiler refuses a path that forgets to
+/// answer. Rust answers from `Drop` there.
+pub linear enum Reply {
+    One(std.sync.Shared<Slot>)
+    Inbox { id: u64, token: u64, sink: std.sync.Sink<Vec<segment_log.Completion>> }
+}
+
+pub fn new_slot() -> std.sync.Shared<Slot> {
+    std.sync.Shared.new(Slot { answer: std.sync.Mutex.new(Option<Result<segment_log.Committed, segment_log.CommitError>>.None), flag: std.sync.WaitFlag.new() })
+}
+
+pub fn free_slot(move slot: std.sync.Shared<Slot>) {
+    std.sync.Shared.release_with(move slot) { move s: Slot =>
+        let Slot { answer, flag } = move s
+        let _ = std.sync.Mutex.into_inner(move answer)
+        std.sync.WaitFlag.close(move flag)
+    }
+}
+
+/// The slot's answer, if the writer has given it.
+pub fn slot_answer(slot: std.sync.Shared<Slot>) -> Option<Result<segment_log.Committed, segment_log.CommitError>> {
+    std.sync.Shared.with(slot) { s => s.answer.with { mut a => std.mem.replace(mut a, Option.None) } }
+}
+
+pub fn slot_wait(slot: std.sync.Shared<Slot>) {
+    std.sync.Shared.with(slot) { s => await_flag(s.flag) }
+}
+
+/// Drops a reply whose request was never queued.
+pub fn Reply.discard(move r: Reply) {
+    match move r {
+        .One(slot) => free_slot(move slot),
+        .Inbox { id: _, token: _, sink } => std.sync.Sink.release(move sink),
+    }
+}
+
+/// One inbox's answers for the group at hand.
+priv struct Lane {
+    sink: std.sync.Sink<Vec<segment_log.Completion>>
+    batch: Vec<segment_log.Completion>
+}
+
+/// The answers of one group on their way out.
+pub struct Outbox {
+    priv lanes: Vec<Lane>
+    priv by_inbox: Map<u64, u64>
+}
+
+pub fn Outbox.new() -> Outbox {
+    Outbox { lanes: Vec.new_linear<Lane>(), by_inbox: Map.new<u64, u64>() }
+}
+
+pub fn Outbox.add(mut out: Outbox, move reply: Reply, move answer: Result<segment_log.Committed, segment_log.CommitError>) {
+    match move reply {
+        .One(slot) => {
+            let filled = Option.Some(move answer)
+            std.sync.Shared.with(slot) { s =>
+                s.answer.with { mut a => std.mem.swap(mut a, mut filled) }
+                s.flag.notify_all()
+            }
+            free_slot(move slot)
+        },
+        .Inbox { id, token, sink } => {
+            let done = segment_log.Completion { token, result: move answer }
+            match out.by_inbox.get_cloned(id) {
+                .Some(i) => {
+                    std.sync.Sink.release(move sink)
+                    out.lanes[i].batch.push(move done)
+                },
+                .None => {
+                    out.by_inbox.insert(id, out.lanes.len_linear())
+                    out.lanes.push_linear(Lane { sink: move sink, batch: [move done] })
+                },
+            }
+        },
+    }
+}
+
+/// Wakes each inbox once. The channels are unbounded, so a slow reader never blocks the writer;
+/// `pending_byte_budget` does not count answers that nobody has read.
+pub fn Outbox.flush(move out: Outbox) {
+    let Outbox { lanes, by_inbox: _ } = move out
+    std.Vec.drain_with(move lanes) { move lane: Lane =>
+        let Lane { sink, batch } = move lane
+        let _ = sink.send(move batch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+/// `Reply` is sealed to this namespace, so `SegmentLog` builds one here.
+pub fn one(move slot: std.sync.Shared<Slot>) -> Reply { Reply.One(move slot) }
+
+pub fn inbox(id: u64, token: u64, move sink: std.sync.Sink<Vec<segment_log.Completion>>) -> Reply { Reply.Inbox { id, token, sink: move sink } }

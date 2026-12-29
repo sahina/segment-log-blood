@@ -1,0 +1,141 @@
+// The key index: 4 KiB pages of `(hash, position, record)` entries, and the pair of frames that
+// hold the key filter and the pages.
+namespace segment_log.codec
+
+pub const KEY_ENTRY_LEN: u64 = 16
+priv const PAGE_CRC_AT: u64 = 4092
+/// Where a page's entry slots end and its entry count starts.
+priv const PAGE_COUNT_AT: u64 = 4080
+
+/// Orders by hash, then position, then record: the order of the index.
+@derive(Copy, Eq, Ord, Show)
+pub struct KeyEntry {
+    pub hash: u64
+    /// The file position of the group frame that holds the record.
+    pub position: u32
+    /// The record's index in that frame.
+    pub record: u32
+}
+
+/// Appends a key filter frame and then its key index frame, and returns the length of the filter
+/// frame. `entries` are sorted in place. `segment_base` is the segment's `base_offset`, which
+/// seeds each page's CRC; `base_offset` is the frames' next unused log offset; `filter_at` is the
+/// file position where the filter frame will be written. On failure `out` is unchanged.
+pub fn encode_key_frames(log: LogId, segment_base: u64, epoch: u64, base_offset: u64, filter_at: u64, mut entries: [KeyEntry], mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let count = entries.len()
+    if count > KEYED_RECORD_LIMIT { fail .Count }
+    std.slice.sort_unstable(mut entries)
+    for i in 1..count {
+        if entries[i - 1] == entries[i] { fail .Order }
+    }
+    let start = encode_key_filter(log, epoch, base_offset, filter_at, entries, mut out)
+    let filter_len = out.len() - start
+    encode_key_index(log, segment_base, epoch, base_offset, entries, mut out)
+    filter_len
+}
+
+/// `entries` must be sorted.
+priv fn encode_key_filter(log: LogId, epoch: u64, base_offset: u64, filter_at: u64, entries: [KeyEntry], mut out: std.bytes.Bytes) -> u64 {
+    let count = entries.len()
+    let pages = page_count(count)
+    let padding = filter_padding(filter_at, count)
+    let size = filter_size(count)
+    let start = begin(mut out, KIND_KEY_FILTER, epoch, base_offset, count, BODY_HEADER_LEN + size + padding)
+    for page in 0..pages {
+        out.push_u64_le(entries[page * PAGE_ENTRIES].hash)
+    }
+    let blocks_at = out.len()
+    out.resize(blocks_at + size - 8 * pages + padding, 0)
+    for entry in entries {
+        let p = probes(entry.hash, block_count(count))
+        for bit in p.bits {
+            let at = blocks_at + BLOCK_BYTES * p.block + bit / 8
+            out.set(at, out.byte(at) | bit_mask(bit))
+        }
+    }
+    finish(log, mut out, start)
+    start
+}
+
+priv fn encode_key_index(log: LogId, segment_base: u64, epoch: u64, base_offset: u64, entries: [KeyEntry], mut out: std.bytes.Bytes) {
+    let count = entries.len()
+    let pages = page_count(count)
+    let start = begin(mut out, KIND_KEY_INDEX, epoch, base_offset, count, BODY_HEADER_LEN + PAGE_SIZE * pages)
+    for number in 0..pages {
+        let first = number * PAGE_ENTRIES
+        encode_page(log, segment_base, number, entries[first..std.num.min(first + PAGE_ENTRIES, count)], mut out)
+    }
+    finish(log, mut out, start)
+}
+
+priv fn encode_page(log: LogId, segment_base: u64, number: u64, entries: [KeyEntry], mut out: std.bytes.Bytes) {
+    let start = out.len()
+    for entry in entries {
+        out.push_u64_le(entry.hash)
+        out.push_u32_le(entry.position)
+        out.push_u32_le(entry.record)
+    }
+    out.resize(start + PAGE_COUNT_AT, 0)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u64_le(0)
+    let crc = log.page_crc(segment_base, number, out.view_range(start, out.len()))
+    out.push_u32_le(crc)
+}
+
+/// The entries of one checked page, in order.
+@derive(Copy)
+pub struct Page {
+    priv entries: [u8]
+}
+
+pub fn Page.len(p: Page) -> u64 {
+    p.entries.len() / KEY_ENTRY_LEN
+}
+
+pub fn Page.entry(p: Page, i: u64) -> KeyEntry {
+    let at = KEY_ENTRY_LEN * i
+    KeyEntry {
+        hash: std.bytes.load_u64_le(p.entries, at),
+        position: std.bytes.load_u32_le(p.entries, at + 8),
+        record: std.bytes.load_u32_le(p.entries, at + 12),
+    }
+}
+
+/// The index of the first entry whose hash is `hash` or more. The entries for `hash` follow it.
+pub fn Page.lower_bound(p: Page, hash: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if p.entry(middle).hash < hash {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Checks page `number` of the key index of the segment at `segment_base`: its CRC, its place
+/// among the `count` keyed records, its zero bytes, its order and its `fence`.
+pub fn decode_page(log: LogId, segment_base: u64, page: [u8], number: u64, count: u64, fence: u64) -> Page from { page } fails { Error } {
+    if page.len() != PAGE_SIZE { fail .Length }
+    let pages = page_count(count)
+    if number >= pages { fail .Count }
+    if log.page_crc(segment_base, number, page) != std.bytes.load_u32_le(page, PAGE_CRC_AT) { fail .Crc }
+    let expected = if number + 1 == pages { count - number * PAGE_ENTRIES } else { PAGE_ENTRIES }
+    if std.bytes.load_u32_le(page, PAGE_COUNT_AT).to_u64() != expected { fail .Count }
+    let used = expected * KEY_ENTRY_LEN
+    for b in page[used..PAGE_COUNT_AT] {
+        if b != 0 { fail .Reserved }
+    }
+    for b in page[PAGE_COUNT_AT + 4..PAGE_CRC_AT] {
+        if b != 0 { fail .Reserved }
+    }
+    let checked = Page { entries: page[0..used] }
+    for i in 1..expected {
+        if checked.entry(i - 1) >= checked.entry(i) { fail .Order }
+    }
+    if checked.entry(0).hash != fence { fail .Fence }
+    checked
+}

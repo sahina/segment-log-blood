@@ -1,0 +1,65 @@
+/// What the power cut sweeps do last: open the log that is left, as the next process does, and use it.
+/// `segment_log.testing.survey` has judged the same files by hand before.
+namespace segment_log.crash
+
+/// Whether a sweep opens the log after this cut. The simulated machine has the memory for one cut in four, so
+/// each of a test's 8 seeds takes other ones, and together they open the log 4 times for every edge and side.
+priv fn opens_again(step: u64, seed: u64) -> bool { (step + seed) % 4 == 0 }
+
+/// Opens the log and checks that it is the one `found` describes, with every acknowledged record. Then it
+/// takes a new record, and answers a retry of each acknowledged keyed one with the first position. After
+/// the close everything is still there. Returns what is wrong, or "".
+priv fn reopened(found: segment_log.testing.Survey, acked: [segment_log.testing.Acked], options: segment_log.Options) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let mark = found.payloads.len()
+    let is_sealed = found.segments.len() > 0 && found.segments[found.segments.len() - 1].sealed
+    let wrong = ""
+    let opened = try segment_log.SegmentLog.scoped("/log", options) { log =>
+        wrong = same_records(log, found, acked)
+        if wrong == "" { wrong = if is_sealed { stays_sealed(log) } else { goes_on(log, acked, mark) } }
+    }
+    if opened is .Err(_) { return "it does not open" }
+    if wrong != "" { return wrong }
+    let after = segment_log.testing.survey("/log")?
+    if after.wrong is .Some(why) { return "after the reopen: $why" }
+    if after.pending || after.torn_header || !segment_log.testing.holds_all(after.segments, acked) { return "the reopen lost something" }
+    if after.payloads.len() != mark + (if is_sealed { 0 } else { 1 }) { return "the reopen left ${after.payloads.len()} records" }
+    ""
+}
+
+/// Every record of `found`, in order, and each acknowledged one with all its fields.
+priv fn same_records(log: segment_log.SegmentLog, found: segment_log.testing.Survey, acked: [segment_log.testing.Acked]) -> str needs { std.sys.Fs } {
+    let mark = found.payloads.len()
+    if log.watermark() != mark { return "the watermark is ${log.watermark()}, not $mark" }
+    let .Ok(all) = try log.read(0, std.u64.MAX) else { return "a read fails" }
+    if all.len() != mark { return "a read gives ${all.len()} records" }
+    for i in 0..mark {
+        if all[i].offset != i || all[i].payload != segment_log.testing.bytes(found.payloads[i]) { return "record $i is another one" }
+    }
+    for one in acked {
+        let r: view segment_log.Record = all[one.offset]
+        let key: Option<Vec<u8>> = if one.keyed { .Some(segment_log.testing.bytes("${one.stream}-${one.revision}")) } else { .None }
+        if r.stream != segment_log.testing.bytes(one.stream) || r.revision != one.revision || r.key != key || r.payload != segment_log.testing.bytes(one.payload) { return "record ${one.offset} is not what was acknowledged" }
+        let head = log.stream_head(segment_log.testing.bytes(one.stream))
+        if !(head is .Some(h) && h.offset >= one.offset && h.revision >= one.revision) { return "the head of ${one.stream} is behind" }
+    }
+    ""
+}
+
+priv fn stays_sealed(log: segment_log.SegmentLog) -> str needs { std.sys.Clock } {
+    let refused = try { log.append(segment_log.testing.single("after", 0, "after"))?.release(); false } catch { segment_log.AppendError.Sealed => true, _ => false }
+    if refused { "" } else { "a sealed log takes a record" }
+}
+
+priv fn goes_on(log: segment_log.SegmentLog, acked: [segment_log.testing.Acked], mark: u64) -> str needs { std.sys.Clock } {
+    for one in acked {
+        if !one.keyed { continue }
+        let again = answer_to(log, segment_log.testing.keyed(one.stream, one.revision, one.payload))
+        if !(again is .Some(c) && c.deduplicated && c.records[0].offset == one.offset && c.records[0].revision == one.revision) { return "a retry of record ${one.offset} is not recognized" }
+    }
+    let new = answer_to(log, segment_log.testing.single("after", 0, "after"))
+    if new is .Some(c) && !c.deduplicated && c.records[0].offset == mark && c.records[0].revision == 0 { "" } else { "a new record does not follow" }
+}
+
+priv fn answer_to(log: segment_log.SegmentLog, move submit: segment_log.Submit) -> Option<segment_log.Committed> needs { std.sys.Clock } {
+    try { .Some(log.append(move submit)?.wait()?) } catch { _ => .None }
+}

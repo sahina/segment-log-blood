@@ -1,0 +1,80 @@
+// Random groups within the limits, encoded and decoded back.
+namespace segment_log.codec
+
+/// Where one drawn record's parts lie in the drawn data.
+priv struct Drawn {
+    start: u64
+    stream_len: u64
+    key_len: u64
+    payload_len: u64
+    revision: u64
+}
+
+/// A length from 1 to `max`, often at one of the ends.
+priv fn draw_len(mut t: std.Tape, max: u64) -> u64 {
+    match t.pick(4) {
+        0 => 1,
+        1 => max,
+        _ => 1 + t.pick(std.num.min(max, 24)),
+    }
+}
+
+test "random groups survive a round trip" (seed: u64, mut t: std.Tape) {
+    let log = LogId.new([7; 16])
+    let data = std.bytes.Bytes.new()
+    let drawn: Vec<Drawn> = []
+    let count = 1 + t.pick(8)
+    for i in 0..count {
+        let d = Drawn {
+            start: data.len(),
+            stream_len: draw_len(mut t, STREAM_LEN_MAX),
+            key_len: if t.bool() { 0 } else { draw_len(mut t, KEY_LEN_MAX) },
+            payload_len: t.pick(64),
+            revision: t.pick_any(),
+        }
+        let fill = t.pick(256).to_u8()
+        data.resize(d.start + d.stream_len + d.key_len + d.payload_len, fill ^ i.to_u8())
+        drawn.push(move d)
+    }
+    let entries: Vec<Entry> = []
+    for d in drawn {
+        let key_at = d.start + d.stream_len
+        let payload_at = key_at + d.key_len
+        entries.push(Entry {
+            stream: data.view_range(d.start, key_at),
+            key: if d.key_len == 0 { .None } else { .Some(data.view_range(key_at, payload_at)) },
+            payload: data.view_range(payload_at, payload_at + d.payload_len),
+            revision: d.revision,
+        })
+    }
+    let epoch = t.pick_any()
+    let base_offset = t.pick(1000000)
+    let append_time = t.pick_any()
+    let out = std.bytes.Bytes.new()
+    // A frame does not depend on what precedes it.
+    let lead = t.pick(16)
+    out.resize(lead, 0xaa)
+    encode_group(log, epoch, base_offset, append_time, entries, mut out)?
+
+    let bytes = out.view_range(lead, out.len())
+    assert bytes.len() == ENVELOPE_LEN + group_body_len(entries)?
+    let frame = decode(log, bytes)?
+    assert frame.epoch == epoch && frame.base_offset == base_offset
+    let .Group(g) = frame.body else { assert false; return }
+    assert g.append_time == append_time && g.count == count
+    let at: u64 = 0
+    for want in entries {
+        let here = record_position(at)
+        let got = next_entry(g.records, mut at)
+        let again = entry_at(bytes, here)
+        assert std.bytes.eq(got.stream, want.stream) && std.bytes.eq(again.stream, want.stream)
+        assert std.bytes.eq(got.payload, want.payload) && got.revision == want.revision
+        assert got.key.is_some() == want.key.is_some()
+        if got.key is .Some(k) {
+            if want.key is .Some(w) {
+                assert std.bytes.eq(k, w)
+            }
+        }
+    }
+    assert at == g.records.len()
+}

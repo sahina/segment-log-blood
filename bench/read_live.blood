@@ -1,0 +1,87 @@
+/// One reader on a writable log with no appender, as `examples/readers_probe.rs run DIR 0 1` of the Rust
+/// repo.
+///
+///     read_live DIR scan|random SECONDS BATCH [--owned]
+///
+/// Opening writes to the log, so each program needs a copy of its own. The reads are those of
+/// `bench/read.blood`, through the handle; `--owned` is as there.
+namespace segment_log_bench.read_live
+
+priv fn below(mut state: u64, n: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state % std.num.max(n, 1)
+}
+
+priv fn measure(log: segment_log.SegmentLog, random: bool, seconds: u64, size: u64, owned: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, segment_log.ReadError } {
+    let history = log.watermark()
+    let batch = segment_log.ReadBatch.new()
+    let took: Vec<u64> = Vec.with_capacity(1_000_000)
+    let records: u64 = 0
+    let cursor: u64 = 0
+    let state: u64 = 0x9e3779b97f4a7c15 ^ 1
+    let started = std.perf.now_ns()
+    let now = started
+    while now < started + seconds * 1_000_000_000 {
+        if cursor >= history { cursor = 0 }
+        let from = if random { below(mut state, if history > size { history - size } else { 0u64 }) } else { cursor }
+        let began = std.perf.now_ns()
+        let got: u64 = 0
+        if owned {
+            let read = log.read(from, size)?
+            now = std.perf.now_ns()
+            for i in 0..read.len() { assert read[i].offset == from + i }
+            got = read.len()
+        } else {
+            log.read_into(from, size, std.u64.MAX, mut batch)?
+            now = std.perf.now_ns()
+            for i in 0..batch.len() { assert batch.get(i).offset == from + i }
+            got = batch.len()
+        }
+        took.push(now - began)
+        records += got
+        cursor = from + got
+    }
+    let rate = records * 1000 / std.num.max((now - started) / 1_000_000, 1)
+    took.sort_u64()
+    let p50 = took[(took.len() - 1) / 2]
+    let p99 = took[(took.len() - 1) * 99 / 100]
+    let line = "READ kind=live readers=1 records_as=${if owned { "owned" } else { "batch" }} pattern=${if random { "random" } else { "scan" }} batch=$size calls=${took.len()} records=$records records_per_s=$rate p50_us=${p50 / 1000}.${p50 % 1000 / 100} p99_us=${p99 / 1000}.${p99 % 1000 / 100}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let owned = args.len() == 5 && args[4] == "--owned"
+        let known = args.len() == 4 || owned
+        let seconds = if known { (try std.num.parse_u64(args[2])).ok() ?? 0 } else { 0u64 }
+        let size = if known { (try std.num.parse_u64(args[3])).ok() ?? 0 } else { 0u64 }
+        if seconds == 0 || size == 0 || !(args[1] == "scan" || args[1] == "random") {
+            std.sys.Stdio.eprintln("usage: read_live DIR scan|random SECONDS BATCH [--owned]")
+            return 2
+        }
+        try {
+            let owner = segment_log.SegmentLog.open(args[0], segment_log.Options {})?
+            defer owner.close()
+            let log: view segment_log.SegmentLog = owner.log
+            measure(log, args[1] == "random", seconds, size, owned)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("error: $kind $path")
+                1
+            },
+            segment_log.OpenError.Io(error) => {
+                std.sys.Stdio.eprintln("error: ${error.kind} ${error.path}")
+                1
+            },
+            segment_log.ReadError.Corrupt { segment, position } => {
+                std.sys.Stdio.eprintln("error: segment $segment is corrupt at byte $position")
+                1
+            },
+            _ => 1,
+        }
+    }
+}

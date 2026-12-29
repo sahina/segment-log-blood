@@ -1,0 +1,170 @@
+/// Prints a log in the referee's dump format (`crosscheck/README.md`). An unsealed log is copied, and
+/// the copy recovered and sealed, so that DIR never changes.
+///
+///     dump DIR [--digest]
+///
+/// Exit 0, or 2 with `error: ...` on stderr.
+namespace segment_log_tools.dump
+
+priv const BATCH_RECORDS: u64 = 1024
+priv const BATCH_BYTES: u64 = 4_194_304
+/// Output is written in pieces of about this size.
+priv const FLUSH_AT: u64 = 65_536
+
+priv fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if bytes.len() == 0 {
+        out.push_byte('-')
+        return
+    }
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+}
+
+priv fn push_digest(mut out: std.bytes.Bytes, payload: [u8]) {
+    let crc = std.hash.crc32c(payload).to_u64()
+    for i in 0..8u64 {
+        out.push_byte(std.enc.hex_digit_lower((crc >> (28 - 4 * i)) & 15))
+    }
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, record: segment_log.RecordView, digest: bool) {
+    out.push_str("record ")
+    out.push_u64(record.offset)
+    out.push_byte(' ')
+    out.push_u64(record.revision)
+    out.push_byte(' ')
+    push_hex(mut out, record.stream)
+    out.push_byte(' ')
+    match record.key {
+        .Some(key) => push_hex(mut out, key),
+        .None => out.push_byte('-'),
+    }
+    out.push_byte(' ')
+    out.push_u64(record.payload.len())
+    out.push_byte(' ')
+    if digest { push_digest(mut out, record.payload) } else { push_hex(mut out, record.payload) }
+    out.push_byte('\n')
+}
+
+priv fn print_log(mut reader: segment_log.LogReader, digest: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let watermark = reader.watermark()
+    out.push_str("watermark ")
+    out.push_u64(watermark)
+    out.push_byte('\n')
+    let streams = std.SecureMap.new<Vec<u8>, ()>()?
+    let batch = segment_log.ReadBatch.new()
+    let next: u64 = 0
+    while next < watermark {
+        match try reader.read_into(next, BATCH_RECORDS, BATCH_BYTES, mut batch) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("$e"),
+        }
+        if batch.is_empty() { return .Err("read returned nothing at $next, below $watermark") }
+        for i in 0..batch.len() {
+            let record = batch.get(i)
+            if record.offset != next { return .Err("read returned offset ${record.offset}, not $next") }
+            next += 1
+            push_record(mut out, record, digest)
+            if streams.index_of_slice_opt(record.stream) is .None { streams.insert(std.slice.to_vec(record.stream), ()) }
+            if out.len() >= FLUSH_AT {
+                std.sys.Stdio.write_out(out.view_of())?
+                out.clear()
+            }
+        }
+    }
+    let sorted = Vec.new<Vec<u8>>()
+    for stream in streams.keys_view() {
+        sorted.push(stream.clone())
+    }
+    sorted.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    for stream in sorted {
+        match reader.stream_head(stream) {
+            .Some(head) => {
+                out.push_str("head ")
+                push_hex(mut out, stream)
+                out.push_byte(' ')
+                out.push_u64(head.revision)
+                out.push_byte(' ')
+                out.push_u64(head.offset)
+                out.push_byte('\n')
+            },
+            .None => return .Err("no head for a stream"),
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+    .Ok(())
+}
+
+/// Recovers a copy of the log in `dir` and seals it, in the directory `copy`.
+priv fn seal_copy(dir: str, copy: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".seg") { let _ = std.sys.Fs.copy_file_with(std.path.join(dir, entry.name), std.path.join(copy, entry.name), std.sys.CopyOptions {})? }
+    }
+    let owner = segment_log.SegmentLog.open(copy, segment_log.Options {}) catch { e => return .Err("$e") }
+    let sealed = try owner.log.seal()
+    owner.close()
+    match sealed { .Ok(_) => .Ok(()), .Err(e) => .Err("$e") }
+}
+
+priv fn run(dir: str, digest: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { std.sys.IoError } {
+    match try segment_log.LogReader.open(dir) {
+        .Ok(reader) => reader.close(),
+        .Err(.NotSealed) => return dump_copy(dir, digest)?,
+        // `print_sealed` meets it again.
+        .Err(_) => {},
+    }
+    print_sealed(dir, digest)?
+}
+
+priv fn dump_copy(dir: str, digest: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads } fails { std.sys.IoError } {
+    // A writer would create a log in the copy of an empty directory.
+    if segment_log_tools.workload.segment_count(dir)? == 0 { return .Err("$dir: no segment file, so not a log") }
+    let copy = std.r#test.TempDir.with_prefix("segment-log-dump")?
+    defer std.r#test.TempDir.close_quiet(move copy)
+    let path = copy.join("log")?
+    std.sys.Fs.create_dir_mode(path, 448)?
+    if seal_copy(dir, path)? is .Err(why) { return .Err(why) }
+    print_sealed(path, digest)?
+}
+
+priv fn print_sealed(dir: str, digest: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    match try segment_log.LogReader.open(dir) {
+        .Err(e) => .Err("$e"),
+        .Ok(reader) => {
+            let result = try print_log(mut reader, digest)
+            reader.close()
+            match result {
+                .Ok(printed) => printed,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let digest = args.len() == 2 && args[1] == "--digest"
+        if args.len() != 1 && !digest {
+            std.sys.Stdio.eprintln("usage: dump DIR [--digest]")
+            2u8
+        } else {
+            match try run(args[0], digest) {
+                .Ok(printed) => match printed {
+                    .Ok(_) => 0u8,
+                    .Err(message) => {
+                        std.sys.Stdio.eprintln("error: $message")
+                        2u8
+                    },
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.kind} ${e.path}")
+                    2u8
+                },
+            }
+        }
+    }
+}
